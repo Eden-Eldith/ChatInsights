@@ -1,7 +1,13 @@
-# ChatInsights
+# ChatInsights v4
+
+> [!IMPORTANT]
+> **If you're downloading ChatInsights again, build v4 into a new, empty folder.** The main download, `chat-insights-app.py`, now creates a different vault layout. It groups chats by year and month, adds provider folders for mixed imports, and puts the date first in filenames.
+>
+> To keep an earlier vault's structure, **do not select that vault, a folder inside it, or its previous ChatInsights output directory as the v4 output**. You can use the same source JSONs. To continue building with the previous layout, use [ChatInsights v3.1](Versions/chat-insights-app-V-3.1.py).
+
 ## The Personal Knowledge Graph You Didn't Know You Already Wrote
 ![My Personal Vault](https://i.imgur.com/6J00Gu1.png)
-ChatInsights is a Python application designed to process your **ChatGPT, Claude, and Deepseek** JSON exports, analyze conversation concepts, and generate a structured Obsidian vault for knowledge management. It also extracts training data pairs for potential LLM fine-tuning.
+ChatInsights builds one Obsidian vault from your **ChatGPT, Claude and DeepSeek** JSON exports. Select files or folders from any combination of providers, choose an output directory and build. Concept notes link to matching conversation titles across the vault. The app also extracts training pairs for LLM fine-tuning.
 > ⚡️ Inspired by this Reddit post: [Mining Your AI Conversation History — r/ChatGPTPro](https://www.reddit.com/r/ChatGPTPro/comments/1jzzgie/mining_your_ai_conversation_history_the_complete/)
 >
 > While I originally built this tool to manage my own GPT conversations, this post aligned so perfectly with the vision that I decided to finalize and share it.
@@ -10,19 +16,23 @@ ChatInsights is a Python application designed to process your **ChatGPT, Claude,
 
 ## 🆕 What's New
 
-### Version 3 (Current) - December 2025
+### Version 4 · November 2026
 
 | Version | Platforms Supported | Key Features |
 |---------|---------------------|--------------|
 | v1 | ChatGPT only | Basic conversation export, concept tracking, training data |
 | v2 | ChatGPT + Claude | Multi-platform support, auto-detection, empty file cleanup |
-| **v3** | **ChatGPT + Claude + Deepseek** | **Model headers, thinking blocks, summaries, reasoning chains** |
+| v3 | ChatGPT + Claude + DeepSeek | Model headers, thinking blocks, summaries, reasoning chains |
+| **v4** | **ChatGPT + Claude + DeepSeek** | **Batch import, split exports, one vault, chronological filenames and expanded concept tracking** |
+
+Add legacy single-file exports and newer split exports to the same build. Multiple providers get named folders. Year, month and date-first filenames sort chronologically in Obsidian’s A–Z view.
+
+### Version 3 Highlights
 
 #### 🚀 Deepseek Platform Support
 - Full support for Deepseek conversation exports
 - Handles Deepseek's unique `fragments` message structure (REQUEST, RESPONSE, THINK)
 - Auto-detection distinguishes Deepseek from ChatGPT format
-- Deepseek radio button added to platform selection
 
 #### 🏷️ Model Identification Headers
 All exported `.md` and `.txt` files now include a header showing:
@@ -37,7 +47,7 @@ All exported `.md` and `.txt` files now include a header showing:
 **Platform Support:**
 - ✅ **ChatGPT**: Extracts `model_slug` from message metadata (e.g., `gpt-4o`, `gpt-5-instant`)
 - ✅ **Deepseek**: Extracts `model` field from messages (e.g., `deepseek-chat`, `deepseek-coder`)
-- ⚠️ **Claude**: Defaults to "Claude" (Anthropic does not include model version in exports)
+- ⚠️ **Claude**: Uses the exported model when present and falls back to "Claude"
 
 #### 🧠 Claude Thinking Block Extraction
 - Extracts Claude's internal reasoning/thinking blocks from conversations
@@ -74,71 +84,59 @@ All exported `.md` and `.txt` files now include a header showing:
 
 ## Features
 
-*   **Multi-Platform Export Processing:** Reads `conversations.json` from **ChatGPT, Claude, and Deepseek** and extracts conversation data with auto-detection.
+*   **Batch import** reads conversation JSONs from files and folders, detects each provider and merges overlapping exports. For a repeated conversation ID within a provider, it keeps the copy with the latest update timestamp.
 *   **Model Identification:** Outputs include model headers showing which AI model was used (e.g., `gpt-4o`, `deepseek-chat`, `Claude`).
-*   **Thinking Block Extraction:** Captures Claude's extended thinking and Deepseek's reasoning chains with `(Thinking)` suffix.
-*   **Text Log Generation:** Creates individual `.txt` files for each conversation, organized by month and year in a `data` subdirectory.
+*   **Thinking Block Extraction:** Captures Claude's extended thinking and DeepSeek's reasoning chains with `(Thinking)` suffix.
+*   **Text logs** place individual `.txt` transcripts in `data/`, organised by year and month.
 *   **Obsidian Vault Creation:** Automatically generates an Obsidian-ready vault structure:
-    *   **Concept Notes:** Creates `.md` files for key concepts identified in conversation titles (using customizable regex). Includes metadata, evolution trends, related concepts, and links to relevant conversations.
-    *   **Conversation Logs:** Copies the raw conversation logs into an `Obsidian/Conversations` subdirectory (preserving the monthly structure) and converts them to `.md` files, allowing direct linking from concept notes.
-    *   **Maps of Content (MOC):** Generates `Concepts-MOC.md` linking to all identified concept notes.
-    *   **Dashboard:** Creates `Concept-Dashboard.md` with Dataview queries for visualizing concept data within Obsidian.
-    *   **Term Analysis:** Generates `Recurring-Terms.md` highlighting frequently used terms in titles that might be potential new concepts.
-*   **Training Data Extraction:** Generates instruction-response pairs from user-assistant interactions in JSONL or CSV format, suitable for fine-tuning LLMs.
+    *   **Concept Notes:** Creates `.md` files for key concepts identified in conversation titles and recurring through the dialogue (using customizable regex). Includes metadata, evolution trends, related concepts, and links to relevant conversations.
+    *   **Conversation Logs:** Creates a matching Markdown transcript in the vault’s `Conversations/` directory and links concept notes to the corresponding paths.
+    *   **Maps and dashboards.** Open `Concepts-MOC.md` at the vault root to browse the whole collection. Under `Providers/`, each provider has its own concept notes, MOC, dashboard and recurring-terms report. Both views link to the same transcripts.
+    *   **Dataview.** The dashboard calendar places chats on their conversation dates. The concept tables show mentions and first and last mention dates for the collection you are browsing.
+    *   **Recurring terms.** Each `Recurring-Terms.md` includes the tracker definitions used for that collection and a complete proposed revision you can copy into the Concept Tracker tab.
+*   **Training data.** A mixed build streams the combined dataset and the provider files in `data/ChatGPT/`, `data/Claude/` and `data/DeepSeek/`. Each collection has a `pruned.json`, a `training_data.jsonl` and a chronological `conversation_titles.txt`. The Training Data tab also lets you export JSONL or CSV for one provider or all of them.
+*   **Prompt–reply pairs.** All three providers use the same two fields, `instruction` and `response`. Each response joins the public assistant text from one reply. The extractor follows the conversation through thinking, tool calls, tool results and attachment records, using the provider’s reply relationships where available.
+*   **Summary notes.** Each Claude conversation with an exported summary also gets a Markdown note under `Providers/Claude/summaries/YYYY/MM-Month/` in the vault. Its filename matches the dated transcript, and the note links back to that conversation. `pruned.json` also keeps the summary once per conversation, including chats with a summary and no training pairs.
 *   **Streamlined Workflow:** The process of getting conversation logs into the Obsidian vault is now fully automated within the app.
 *   **GUI:** Provides a user-friendly interface built with Tkinter.
 
 ## Requirements
 
-*   Python 3.x
+*   Python 3.9 or later (tested with 3.11)
 *   Tkinter (usually included with standard Python installations)
 
 ## How to Use
 
-# Video Version 
+### Video tutorial for an earlier release
+
 <a href="http://www.youtube.com/watch?feature=player_embedded&v=P8TMdz2KOGI" target="_blank">
   <img src="http://img.youtube.com/vi/P8TMdz2KOGI/0.jpg" alt="tutorial" width="240" height="180" border="10" />
 </a>
 
 
-# Text Version:
-(I usually just double click it)
+### Build a v4 vault
 
-1.  **Run the script:**
-    ```bash
-    python chat-insights-app.py
-    ```
-2.  **Select Export File:** In the "Import & Process" tab, click "Browse" to select your `conversations.json` file downloaded from ChatGPT, Claude, or Deepseek.
-3.  **Select Platform (Optional):** The app auto-detects the platform, but you can manually select ChatGPT, Claude, or Deepseek if needed.
-4.  **Configure (Optional):**
-    *   Adjust the "Output Directory" if you don't want to use the default (`~/ChatInsights`).
-    *   Change the "Your Name", "Assistant Name", and "System Name" to match your usage. These names are used when generating text logs and training data.
-    *   Go to the "Concept Tracker" tab and customize the "Core Concepts to Track" list. Each line should be `ConceptName: regex_pattern`.
-4.  **Process and Analyze:** Click the **"Process & Analyze Concepts"** button. This performs the following steps:
-    *   Processes the JSON export.
-    *   Creates `.txt` logs in the `data` subdirectory.
-    *   Generates `pruned.json` and `training_data.jsonl` in the `data` subdirectory.
-    *   Analyzes conversation titles based on the defined concepts.
-    *   Generates the Obsidian vault structure (`.md` files for concepts, MOC, dashboard, terms) in the `Obsidian/Concepts` subdirectory.
-    *   **Automatically copies** the `.txt` conversation logs from `data` into `Obsidian/Conversations`, renaming them to `.md`.
-5.  **Open in Obsidian:**
-    *   Once processing is complete, click the "Open Output Folder" button to see all generated files.
-    *   Click the "Open Obsidian Vault" button. This opens the `Obsidian/Concepts` folder.
-    *   In Obsidian, choose "Open folder as vault" and select the `Obsidian/Concepts` directory generated by the tool (e.g., `~/ChatInsights/Obsidian/Concepts`).
-    *   You can now browse the concept notes, MOC, dashboard, and click the links within concept notes (like `[[conversation_filename]]`) to directly open the corresponding conversation log.
+1. Double-click `chat-insights-app.py` or run `python chat-insights-app.py`.
+2. In **Import & Process**, click **Add JSON Files…** to select several files at once. Click it again to add files from another location, or use **Add Folder…** to include JSONs in a folder and its subfolders. You can mix these choices. The app detects each provider automatically. For a single file you can also select the provider yourself.
+3. For **Output Directory**, use the new v4 default (`~/ChatInsights-v4`) or choose another new, empty folder outside any earlier vault and its output directory. v4 also stores its settings in `~/ChatInsights-v4`. The v3.1 default was `~/ChatInsights`. Set any custom speaker names or concept patterns before you build.
+4. Click **Build Obsidian Vault** to generate the transcripts, training data, concept notes and dashboard together. **Export Data Only** produces the text logs, title index, structured JSON and JSONL training pairs.
+5. Click **Open Obsidian Vault** to locate the generated folder. In Obsidian, choose **Open folder as vault** and select `Obsidian/Concepts` inside the result directory shown in the app.
+
+The first build writes `data/` and, for a vault build, `Obsidian/` directly inside your chosen output directory. When you reuse that v4 output directory, the app writes the next build into the first available numbered subfolder (`ChatInsights 2/`, `ChatInsights 3/`, and so on) if `data/` or `Obsidian/` already exists there.
 
 ---
 
 ### 📚 Universal Concept Tracker Template
 
-This tool lets you track recurring themes or topics across your ChatGPT conversation history. You can define the concepts you care about, and the app will automatically tag and organize them in your Obsidian vault.
+The **Concept Tracker** tab starts with editable topics covering fields such as neurodiversity, mathematics, healthcare, software development, finance, arts and gaming. It matches each conversation’s title and six 1,500-character windows spread from the start to the end of its dialogue, meaning your messages and the replies without thinking, tool output or attachments. In the dialogue, a concept must appear in at least two windows, so a passing mention does not link the chat. A short chat that fits in two windows needs only one mention. The combined report uses all selected providers, and each provider report uses only that provider’s conversations.
 
-#### 🛠 How It Works
-Each concept is matched using simple keywords. You don’t need to know regular expressions — just list related terms separated by `|` (the vertical bar), and the tool will match any of them.
+Each line defines one concept and its alternatives. Plain terms match whole words without regard to case. Use `|` to separate alternatives, or use a regular expression for more specific matches.
+
+To refine a tracker, open the combined or provider-specific `Recurring-Terms.md`. The first code block contains the active definitions. The second contains a complete tracker you can paste into **Core Concepts to Track** for the next run. The report lists the evidence for additions, including related keywords that recur across distinct titles and recurring two-word subjects found in different contexts. When the titles provide too little evidence, the second block repeats the active tracker.
 
 #### 📌 Starter Template (Edit This!)
 
-Paste this into the **Concept Tracker** tab to get started:
+The tab already contains the full default list. For a shorter starting point, replace it with this:
 
 ```
 AI: AI | Artificial Intelligence | GPT | Claude | LLM | Deepseek 
@@ -146,90 +144,97 @@ Machine Learning: Machine Learning | ML | Training | Fine-Tuning
 Coding: Python | Script | Code | Programming  
 Frameworks: Framework | Architecture | Structure | System  
 Optimization: Optimization | Optimizer | Performance | Speed  
-Server Tools: Server | RCON | Admin | Discord Bot  
+Server Tools: Web Server | Hosting | Load Balancer
 Mental Health: Mental Health | Depression | Anxiety | Support  
 Neurodiversity: Neurodivergent | ADHD | Autism  
-YourProjectName: [ Add your own custom keywords here ]  
+Gardening: Garden | Gardening | Horticulture
 ```
 
 #### 🧠 Tips
 - You can add more concepts by following the same pattern:  
   `ConceptName: keyword1 | keyword2 | keyword3`
 - Keywords are **case-insensitive**, so don’t worry about capitalization.
-- For personal terms (like codenames or aliases), just add a line like:  
-  `ATLAS: ATLAS | A_T_L_A_S`  
+- Start a keyword with `~` to match it in titles only. Use this for words that are common in ordinary chat, for example `History: ~history | historical | medieval`. A title such as “History of Rome” still matches, but “check the chat history” in a conversation does not.
+- To include another topic, add a line such as `Astronomy: Telescope | Observatory | Stargazing`.
 - Be as broad or specific as you want — it’s your knowledge map.
 
 ---
 
 ## Output Structure
 
-Assuming the default output directory (`~/ChatInsights`):
+A three-provider build looks like this. Only providers with imported conversations get a folder.
 
+```text
+<result directory>/
+├── data/
+│   ├── ChatGPT/2026/01-January/2026-01-04_09-30-00_01.0001_Garden_planning.txt
+│   ├── Claude/2026/01-January/2026-01-12_18-15-00_01.0001_Winter_planting.txt
+│   ├── DeepSeek/2026/02-February/2026-02-03_11-00-00_02.0001_Seed_catalogue.txt
+│   ├── DeepSeek/pruned.json                ← DeepSeek conversations
+│   ├── DeepSeek/training_data.jsonl        ← DeepSeek pairs
+│   ├── DeepSeek/conversation_titles.txt    ← DeepSeek title index
+│   ├── conversation_titles.txt
+│   ├── conversation_excerpts.jsonl     ← dialogue windows used for concept matching
+│   ├── pruned.json
+│   └── training_data.jsonl
+└── Obsidian/
+    └── Concepts/                          ← open this folder as the vault
+        ├── Conversations/
+        │   ├── ChatGPT/2026/01-January/2026-01-04_09-30-00_01.0001_Garden_planning.md
+        │   ├── Claude/2026/01-January/2026-01-12_18-15-00_01.0001_Winter_planting.md
+        │   └── DeepSeek/2026/02-February/2026-02-03_11-00-00_02.0001_Seed_catalogue.md
+        ├── Concepts-MOC.md
+        ├── Concept-Dashboard.md
+        ├── Recurring-Terms.md
+        ├── Providers/
+        │   ├── ChatGPT/                    ← concept notes, MOC, dashboard and terms
+        │   ├── Claude/
+        │   │   └── summaries/2026/01-January/2026-01-12_18-15-00_01.0001_Winter_planting.md
+        │   └── DeepSeek/
+        └── …                              matched concept notes
 ```
-~/ChatInsights/
-├── config.json             # Stores application settings
-├── data/                   # Raw processing output
-│   ├── April_2025/         # Example month/year folder
-│   │   ├── convo_title_1_dd_mm_yyyy_hh_mm_ss.txt
-│   │   └── ...
-│   ├── May_2025/
-│   │   └── ...
-│   ├── _empty_untitled_cleanup/  # Empty untitled files moved here
-│   │   └── cleanup_log_*.txt
-│   ├── conversation_titles.txt # List used by concept tracker
-│   ├── pruned.json             # Structured conversation data (includes model info)
-│   └── training_data.jsonl     # Default training data output
-├── Obsidian/
-│   └── Concepts/             # Your Obsidian Vault Root
-│       ├── Conversations/      # Copied & renamed conversation logs
-│       │   ├── April_2025/
-│       │   │   ├── convo_title_1_dd_mm_yyyy_hh_mm_ss.md
-│       │   │   └── ...
-│       │   └── May_2025/
-│       │       └── ...
-│       ├── AI.md               # Example concept note
-│       ├── ATLAS.md            # Example concept note
-│       ├── ...                 # Other concept notes
-│       ├── Concepts-MOC.md     # Map of Content for concepts
-│       ├── Concept-Dashboard.md # Dashboard with Dataview queries
-│       └── Recurring-Terms.md  # Analysis of frequent terms
-└── training_data.csv       # Optional CSV training data output
-```
+
+With a single provider, the year sits directly under `Conversations/`, for example `Conversations/2026/01-January/`. The text logs mirror the same layout under `data/`.
+
+The filename starts with the conversation’s UTC creation date and time (`YYYY-MM-DD_HH-MM-SS`). The update timestamp supplies the date when creation time is unavailable. The next field counts conversations within each provider and calendar month. January starts at `01.0001` and continues with `01.0002`. February starts at `02.0001`. Choose alphabetical order in Obsidian’s file explorer to see chats in chronological order.
+
+On Windows, the title part of the filename is shortened when needed to keep every note within the 260-character path limit. The full title stays in the transcript header. Choose an output folder with a short path, such as the default, to keep titles intact.
 
 ---
 
-- If you have alot of Notes, Then you may want to follow this [fix for the obsidian graph](https://www.reddit.com/r/ObsidianMD/comments/16hvjiy/fix_for_a_slow_obsidian_graph_view/)
-- To take this futher, Use the obsidian plugin [Ai Tagger Universe](https://github.com/niehu2018/obsidian-ai-tagger-universe) and I reccomend [Gemma3 on Ollama 1b version](https://ollama.com/library/gemma3) as the model for super fast tagging 
+- If you have a lot of notes, you may want to follow this [fix for the Obsidian graph](https://www.reddit.com/r/ObsidianMD/comments/16hvjiy/fix_for_a_slow_obsidian_graph_view/)
+- To take this further, use the Obsidian plugin [AI Tagger Universe](https://github.com/niehu2018/obsidian-ai-tagger-universe). I recommend [Gemma3 on Ollama 1b version](https://ollama.com/library/gemma3) as the model for super fast tagging.
 
 ---
 
 ## Supported Platforms
 
-| Platform | Export Format | Detected By | Model Extraction |
-|----------|--------------|-------------|------------------|
-| ChatGPT | `conversations.json` | `mapping` with `message.author.role` (no `fragments`) | ✅ `model_slug` from metadata |
-| Claude | `conversations.json` | `chat_messages` with `sender` field | ⚠️ Defaults to "Claude" |
-| Deepseek | `conversations.json` | `mapping` with `message.fragments` array | ✅ `model` field from messages |
+| Provider | Supported JSON exports |
+|----------|------------------------|
+| ChatGPT | Original `conversations.json` and numbered `conversations-*.json` parts containing message mappings. Includes typed text and any voice transcriptions stored in the JSON. |
+| Claude | Original `conversations.json` and multipart files such as `claude_conversations_part_1.json`. Reads chat messages, summaries, thinking, tool-use blocks and exported attachment text. Attachment text gets its own labelled block in the transcript. |
+| DeepSeek | Legacy exports containing message mappings and newer individual files under `chat_sessions/` containing message lists. Selecting `chat_session_index.json` also includes the JSON session files in the neighbouring `chat_sessions/` folder. |
+
+Extract provider archives before selecting them. Files can have custom names. The process log counts skipped metadata files and conversation records without readable content or a usable date. JSON files inside a selected folder that cannot be read as an export, such as settings files with comments, are skipped and named in the log.
 
 ---
 
 ## Known Limitations
 
 ### Claude Exports
-- **No Model Version**: Anthropic does not include which Claude model (Opus, Sonnet, Haiku, etc.) was used in their exports. The app defaults to showing "Claude" as the model name.
+- The transcript shows “Claude” when the export omits the model name.
 - **Thinking Block Availability**: Thinking blocks only appear if the user had extended thinking enabled during the conversation.
 
 ### ChatGPT Exports
 - Model slug depends on OpenAI including it in the export (generally reliable)
 
-### Deepseek Exports
-- Model field depends on Deepseek including it in the export (generally reliable)
-- Requires `fragments` array in message structure
+### DeepSeek Exports
+- Model field depends on DeepSeek including it in the export (generally reliable)
+- DeepSeek text and reasoning are read from message fragments.
 
 ### General
 - Very large exports (500MB+) may be slow to process
-- Memory usage scales with export size
+- Batch import reads source conversations incrementally and uses temporary disk space in the selected output directory.
 
 ---
 
@@ -251,4 +256,5 @@ See the [LICENSE](LICENSE) file for full terms.
 
 - **Original Application (v1)**: Eden_Eldith (P.C O'Brien) & The Claude 3 Models
 - **v2 & v3 Enhancements**: GitHub Copilot (Claude Opus 4.5)
-- **December 2025** 
+- **December 2025**
+- **v4 Improvements**: OpenAI Codex (GPT-6.2 Astra), November 2026

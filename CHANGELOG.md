@@ -7,6 +7,40 @@
 | v1 | ChatGPT only | Basic conversation export, concept tracking, training data |
 | v2 | ChatGPT + Claude | Multi-platform support, auto-detection, empty file cleanup |
 | v3 | ChatGPT + Claude + Deepseek | Model headers, thinking blocks, summaries, reasoning chains |
+| v3.1 | ChatGPT + Claude + DeepSeek | Cyrillic and other Unicode letters kept in filenames |
+| **v4** | **ChatGPT + Claude + DeepSeek** | **Multi-file vault builds, combined and per-provider reports and datasets, date-first filenames** |
+
+---
+
+## v4 · 28 November 2026
+
+> [!IMPORTANT]
+> **v4 changes the vault layout.** Choose a new, empty output folder outside your earlier vault and its ChatInsights output directory. To continue creating notes with the old folder and filename structure, use the archived [ChatInsights v3.1](Versions/chat-insights-app-V-3.1.py).
+
+- Use `~/ChatInsights-v4` for v4 settings and the default output. v3.1 uses `~/ChatInsights`.
+- Add multiple JSON files or folders from different locations. Folder imports include subfolders. **Build Obsidian Vault** processes the full selection in one run, and **Export Data Only** writes text logs, the title index, pruned JSON and training pairs.
+- Skip JSON files inside a selected folder that cannot be read as an export, such as a settings file with comments or a UTF-16 file, and name each one in the process log. A bad file selected on its own, or an export that breaks partway through, still stops the build.
+- Read original single-file exports, numbered ChatGPT parts, multipart Claude exports and DeepSeek per-session JSONs. Selecting a DeepSeek `chat_session_index.json` also imports the sibling `chat_sessions/` directory.
+- Keep the latest update for each provider and conversation ID when snapshots overlap. Batch import reads conversation records incrementally and stores intermediate transcripts on disk.
+- Group mixed-provider transcripts under `ChatGPT/`, `Claude/` and `DeepSeek/` as applicable. Single-provider imports start directly at the year. Both use year and numbered month folders such as `2026/01-January/`.
+- Start filenames with the UTC creation date and time, falling back to the update time. Follow it with the month and conversation number (`01.0001`, `01.0002`, then `02.0001` for the first February chat). Concept notes link to the specific transcript path in the vault.
+- On Windows, shorten the title part of a filename when needed so that every transcript and summary note stays within the 260-character path limit. The full title stays in the transcript header. If the output folder is too deep for any title to fit, the build stops and asks for a shorter path.
+- Generate a combined MOC, dashboard and set of concept notes, plus a separate set under `Providers/<provider>/`. Dashboard calendars use conversation dates, and concept tables use the corresponding collection’s mentions.
+- Write provider-specific title indexes, structured conversations and training pairs alongside the combined exports. The Training Data tab supports a single provider or all providers in JSONL and CSV.
+- Extract public prompt–reply pairs across thinking, tools and attachments for ChatGPT, Claude and DeepSeek. Join multi-block replies and write the same `instruction` and `response` fields for every provider.
+- Preserve Claude’s exported `summary` once per conversation in `pruned.json` and in a dated vault note under `Providers/Claude/summaries/`.
+- Stream combined and per-provider data during the batch write, including the provider title indexes.
+- Match concepts in each conversation’s title and in six 1,500-character windows spread across its dialogue. A concept must appear in at least two windows, or once in a chat short enough to fit in two. The build saves the windows in `data/conversation_excerpts.jsonl` so **Run Concept Tracker** can reuse them. Thinking, tool output, attachments and context blocks are left out. A build without that file matches titles only.
+- Mark a tracker keyword with `~` to match it in titles only. The defaults mark `~history`, `~proof` and `~equation`, which are common in chats about other topics.
+- Use general-purpose title patterns for gaming, neurodiversity, science and other topics. Each recurring-terms report includes the active tracker and a copy-ready revision based on recurring evidence in its titles.
+- Preserve previous builds. If the selected output directory already contains `data/` or `Obsidian/`, write the next result inside `ChatInsights 2/`, `ChatInsights 3/` or the next available numbered subfolder.
+
+---
+
+## v3.1 · April 2026
+
+- Keep Cyrillic, Chinese and other Unicode letters in transcript filenames instead of replacing them with underscores. Spaces and hyphens become underscores, and a title with no usable characters falls back to `untitled` (PR #4).
+- This release is archived as [Versions/chat-insights-app-V-3.1.py](Versions/chat-insights-app-V-3.1.py) for anyone who wants to keep the v3 vault layout.
 
 ---
 
@@ -49,7 +83,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 ---
 
-## v3 (Current) - December 2025
+## v3 - December 2025
 
 ### New Features
 
@@ -153,7 +187,7 @@ All exported `.md` and `.txt` files now include a header showing:
 - About section updated to reflect multi-platform support
 
 #### Configuration Changes
-- Default names changed from personalized ("Atlas", "Eden") to generic ("Assistant", "User", "System")
+- Default names changed to "Assistant", "User" and "System"
 - Added `last_platform` config option (auto/chatgpt/claude)
 
 #### Technical Changes
@@ -191,7 +225,7 @@ All exported `.md` and `.txt` files now include a header showing:
 - **Concept Tracking**: Identify and track recurring themes/topics
 - **Obsidian Integration**: Generate Obsidian-compatible vault structure
 - **Training Data Generation**: Create JSONL training data for LLM fine-tuning
-- **Customizable Names**: Set custom names for User/Assistant/System roles (default: Atlas/Eden)
+- **Customizable Names**: Set custom names for User/Assistant/System roles
 - **Theme Support**: Light/dark theme options
 - **Progress Tracking**: Real-time progress bar and logging
 
@@ -230,7 +264,7 @@ ChatInsights/
 |--------|----|----|
 | Platforms | ChatGPT only | ChatGPT + Claude |
 | Detection | None | Auto-detection |
-| Default Names | Atlas/Eden/Custom Eden info | Assistant/User/System |
+| Default Names | Project-specific names | Assistant/User/System |
 | Timestamp Format | Unix only | Unix + ISO |
 | Message Structure | `mapping.message.author.role` | + `chat_messages.sender` |
 | Empty File Handling | None | Cleanup to separate folder |
@@ -250,7 +284,7 @@ ChatInsights/
 
 ---
 
-## Known Limitations
+## v3 Known Limitations
 
 ### Claude Exports
 - **No Model Version**: Anthropic does not include which Claude model (Opus, Sonnet, Haiku, etc.) was used in their exports. The app defaults to showing "Claude" as the model name.
@@ -269,7 +303,7 @@ ChatInsights/
 
 ---
 
-## File Format Support
+## v3 File Format Support
 
 | Platform | Export Format | Detected By |
 |----------|--------------|-------------|

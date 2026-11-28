@@ -1,0 +1,18 @@
+# Large local data directories
+/Chat-Insights-Knowledge-Base/
+/Conversations.json/
+
+# Keep chat exports and generated output out of the repo anywhere in the tree.
+# To commit a deliberate sample, use `git add -f <file>`.
+*.json
+*.jsonl
+*.csv
+*.zip
+data/
+Obsidian/
+ChatInsights */
+.chatinsights-*/
+
+# Python bytecode
+__pycache__/
+image.png

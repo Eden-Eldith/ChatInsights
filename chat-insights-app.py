@@ -14,6 +14,7 @@ GNU General Public License for more details.
 
 You should have received a copy of the GNU General Public License
 along with this program. If not, see <https://www.gnu.org/licenses/>.
+Version: 4.0
 """
 
 import os
@@ -21,10 +22,17 @@ import sys
 import json
 import re
 import threading
+import hashlib
+import tempfile
+import subprocess
+from pathlib import Path
+from itertools import groupby
+from typing import NamedTuple, Optional
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, scrolledtext
-from datetime import datetime
-from collections import Counter
+from datetime import datetime, timezone
+from collections import Counter, deque
+from contextlib import ExitStack
 import shutil
 
 # transliteration for Cyrillic names
@@ -61,7 +69,7 @@ def safe_filename_translit(title):
     return safe if safe else "untitled"
 
 """
-ChatInsights v3 - AI Chat Analysis Tool
+ChatInsights - AI Chat Analysis Tool
 =======================================
 A comprehensive tool for analyzing and extracting insights from AI chat conversations.
 Supports ChatGPT, Claude, and Deepseek conversation exports.
@@ -85,14 +93,450 @@ Original application structure by Eden_Eldith(P.C O'Brien).
 """
 
 # Global variables
-OUTPUT_DIR = os.path.join(os.path.expanduser("~"), "ChatInsights")
+OUTPUT_DIR = os.path.join(os.path.expanduser("~"), "ChatInsights-v4")
 CONFIG_FILE = os.path.join(OUTPUT_DIR, "config.json")
+PROVIDER_NAMES = {"chatgpt": "ChatGPT", "claude": "Claude", "deepseek": "DeepSeek"}
+NON_DIALOGUE_ROLES = {
+    "thinking": "thinking", "analysis": "thinking", "tool_use": "tool_use",
+    "function_call": "tool_use", "tool": "tool", "tool_result": "tool",
+    "function": "tool", "attachment": "attachment", "file": "attachment",
+}
+# MAX_PATH less the terminating null. Windows counts UTF-16 code units.
+WINDOWS_MAX_PATH = 259
+# Concept matching reads each title plus evenly spaced windows of the dialogue.
+# A concept must recur in WINDOW_MIN_HITS windows, so a passing mention does not
+# link a conversation. Dialogue that fits in two windows needs only one mention.
+WINDOW_CHARS = 1500
+WINDOW_COUNT = 6
+WINDOW_MIN_HITS = 2
+EXCERPTS_FILE = "conversation_excerpts.jsonl"
+
+
+def dialogue_windows(conversation, width=WINDOW_CHARS, count=WINDOW_COUNT):
+    """Sample the dialogue, without thinking, tool, attachment or context blocks."""
+    text = "\n\n".join(m["text"] for m in conversation["messages"] if m.get("kind", "text") == "text")
+    if len(text) <= width * count:
+        return [text[start:start + width] for start in range(0, max(len(text), 1), width)]
+    # The first and last windows hold the opening and closing; the rest are spread between.
+    step = (len(text) - width) / (count - 1)
+    return [text[round(i * step):round(i * step) + width] for i in range(count)]
+
+
+def _utf16_length(text):
+    return len(text.encode("utf-16-le")) // 2
+
+
+def _truncate_utf16(text, units):
+    # Ignoring decode errors drops half of a surrogate pair cut at the boundary.
+    return text.encode("utf-16-le")[:units * 2].decode("utf-16-le", errors="ignore")
+
+
+def export_files(sources):
+    """Resolve overlapping file/folder selections before reading or writing any output."""
+    paths = set()
+    for source in sources:
+        source = Path(source).resolve()
+        if source.is_file():
+            if source.name == "pruned.json" and source.with_name("conversation_titles.txt").is_file():
+                continue
+            paths.add(source)
+            # DeepSeek's index describes sessions kept in neighbouring files.
+            if source.name.lower() == "chat_session_index.json":
+                sessions = source.parent / "chat_sessions"
+                if sessions.is_dir():
+                    paths.update(p.resolve() for p in sessions.iterdir() if p.is_file() and p.suffix.lower() == ".json")
+        elif source.is_dir():
+            def raise_walk_error(error):
+                raise error
+
+            for root, dirs, files in os.walk(source, onerror=raise_walk_error):
+                # Skip the generated aggregate if a previous build sits inside a
+                # source folder. Other JSONs alongside it may still be exports.
+                if "conversation_titles.txt" in files and "pruned.json" in files:
+                    files.remove("pruned.json")
+                dirs[:] = [d for d in dirs if d != ".obsidian" and not d.startswith(".chatinsights-")]
+                paths.update(Path(root, name).resolve() for name in files if name.lower().endswith(".json"))
+        else:
+            raise ValueError(f"Export source no longer exists: {source}")
+    if not paths:
+        raise ValueError("The selection contains no source export JSON files.")
+    return sorted(paths)
+
+
+def _write_title_header(index, provider=None):
+    index.write("---\n")
+    if provider:
+        index.write(f"provider: {provider}\n")
+    index.write("tags:\n  - help\n  - management\n  - memory\n  - support\n---\n\n")
+
+
+class _BatchDataset:
+    """Open outputs for one dataset in the batch staging directory."""
+
+    def __init__(self, stack, directory, provider=None):
+        directory.mkdir(parents=True, exist_ok=True)
+        self.pruned = stack.enter_context((directory / "pruned.json").open("w", encoding="utf-8"))
+        self.training = stack.enter_context((directory / "training_data.jsonl").open("w", encoding="utf-8"))
+        self.titles = stack.enter_context((directory / "conversation_titles.txt").open("w+", encoding="utf-8"))
+        self.pruned.write("{")
+        self.first_month = True
+        _write_title_header(self.titles, provider)
+        self.title_start = self.titles.tell()
+        self.title_count = 0
+
+    def begin_month(self, relative_directory):
+        if not self.first_month:
+            self.pruned.write(",")
+        self.pruned.write("\n" + json.dumps(relative_directory, ensure_ascii=False) + ":[")
+        self.first_month = False
+
+    def add_title(self, entry):
+        self.title_count += 1
+        self.titles.write(f"{self.title_count}. {entry}")
+
+
+class StoredConversation(NamedTuple):
+    created: str
+    updated: str
+    has_model: bool
+    size: int
+    offset: int
+    rank_size: int
+    message_kinds: Optional[dict] = None
+
+
+class ClaudeTrainingTurn(NamedTuple):
+    id: str
+    parent_id: Optional[str]
+    role: str
+    text: str
+
+class _ExportReader:
+    """Read a JSON export one conversation at a time using the standard library."""
+
+    CHUNK = 64 * 1024
+
+    def __init__(self, stream):
+        self.stream = stream
+        self.buffer = ""
+        self.pos = 0
+        self.decoder = json.JSONDecoder()
+
+    def peek(self):
+        while True:
+            while self.pos < len(self.buffer) and self.buffer[self.pos] in " \t\r\n":
+                self.pos += 1
+            if self.pos < len(self.buffer):
+                return self.buffer[self.pos]
+            self.buffer = self.stream.read(self.CHUNK)
+            self.pos = 0
+            if not self.buffer:
+                return ""
+
+    def take(self, char):
+        if self.peek() != char:
+            raise ValueError(f"Expected {char!r} in JSON export")
+        self.pos += 1
+
+    def value(self):
+        if not self.peek():
+            raise ValueError("Unexpected end of JSON export")
+        while True:
+            try:
+                value, end = self.decoder.raw_decode(self.buffer, self.pos)
+            except json.JSONDecodeError:
+                # A large conversation can span several reads. Grow geometrically
+                # so a multi-megabyte record does not get re-decoded for each 64 KB.
+                partial = self.buffer[self.pos:]
+                chunk = self.stream.read(max(self.CHUNK, len(partial)))
+                if not chunk:
+                    raise
+                self.buffer = partial + chunk
+                self.pos = 0
+                continue
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                # A token ending at the buffer boundary can still have more digits.
+                if end == len(self.buffer) or self.buffer[end] in ".eE":
+                    chunk = self.stream.read(self.CHUNK)
+                    if chunk:
+                        self.buffer = self.buffer[self.pos:] + chunk
+                        self.pos = 0
+                        continue
+            self.pos = end
+            return value
+
+    def array_records(self):
+        self.take("[")
+        if self.peek() != "]":
+            while True:
+                item = self.value()
+                if isinstance(item, dict):
+                    yield item
+                if self.peek() != ",":
+                    break
+                self.take(",")
+        self.take("]")
+
+    def records(self):
+        if self.peek() == "[":
+            yield from self.array_records()
+        elif self.peek() == "{":
+            # A single DeepSeek session and a wrapped array of conversations are
+            # both objects. Look at the top-level fields to distinguish them.
+            self.take("{")
+            record = {}
+            wrapped = False
+            if self.peek() != "}":
+                while True:
+                    key = self.value()
+                    if not isinstance(key, str):
+                        raise ValueError("Expected a JSON object field name")
+                    self.take(":")
+                    if key == "conversations" and self.peek() == "[":
+                        wrapped = True
+                        yield from self.array_records()
+                    else:
+                        record[key] = self.value()
+                    if self.peek() != ",":
+                        break
+                    self.take(",")
+            self.take("}")
+            if not wrapped:
+                yield record
+        else:
+            self.value()
+        if self.peek():
+            raise ValueError("Extra data after JSON export")
+
+
+def iter_export_records(path):
+    """Yield dictionaries from flat arrays, wrapped arrays or a single session."""
+    with open(path, encoding="utf-8-sig") as stream:
+        yield from _ExportReader(stream).records()
+
+
+def iter_pruned_entries(stream):
+    """Stream (transcript directory, conversation) entries from a pruned file."""
+    reader = _ExportReader(stream)
+    reader.take("{")
+    if reader.peek() != "}":
+        while True:
+            directory = reader.value()
+            if not isinstance(directory, str):
+                raise ValueError("Expected a transcript directory in pruned.json")
+            reader.take(":")
+            for conversation in reader.array_records():
+                yield directory, conversation
+            if reader.peek() != ",":
+                break
+            reader.take(",")
+    reader.take("}")
+    if reader.peek():
+        raise ValueError("Extra data after pruned conversations")
+
+
+def iter_pruned_conversations(stream):
+    for _, conversation in iter_pruned_entries(stream):
+        yield conversation
+
+
+def _export_time(value):
+    """Return an export timestamp in UTC, preserving fractional seconds."""
+    try:
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return datetime.fromtimestamp(value, timezone.utc)
+        if isinstance(value, str) and value.strip():
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError, OSError):
+        pass
+    return None
+
+
+# One editable concept per line, in the same format accepted by the tracker tab.
+DEFAULT_CONCEPTS = r"""Mathematics: mathematics | mathematical | algebra | calculus | geometry | probability | number theory | graph theory | \b(?:theorems?|axioms?)\b | ~equation | ~equations | ~proof | ~proofs
+Natural Sciences: biology | chemistry | physics | genetics | ecology | earth science | neuroscience | thermodynamics | climate science
+Quantum Science: quantum | \bqubits?\b | quantum entanglement | superposition | decoherence | wave function
+Astronomy and Space: astronomy | astrophysics | cosmology | spaceflight | space exploration | solar system | \b(?:galax(?:y|ies)|exoplanets?|spacecraft|telescopes?)\b
+Materials Science: materials science | metallurgy | nanotechnology | graphene | semiconductors | polymers | composite materials | material properties
+Engineering: engineering | mechanical design | civil engineering | electrical circuit | structural design | mechanical testing | \b(?:prototypes?|prototyping)\b
+Blockchain: blockchain | cryptocurrency | cryptocurrencies | bitcoin | ethereum | smart contracts | distributed ledger | decentralised finance | decentralized finance
+Cybersecurity: cybersecurity | phishing | malware | ransomware | encryption | authentication | authorisation | authorization | vulnerability management | security audit | data breach
+Healthcare: healthcare | health care | medical | clinical | diagnosis | diagnoses | medication | public health | health services | patient care | rehabilitation
+Agriculture: agriculture | agricultural | farming | horticulture | irrigation | crop rotation | crop yields | soil health | livestock
+Social Sciences: sociology | anthropology | psychology | economics | political science | social policy | public opinion | social research
+Linguistics: linguistics | phonetics | phonology | morphology | semantics | syntax analysis | language acquisition | dialect | etymology
+Geography: geography | geographic | geographical | cartography | geospatial | topography | urban geography | geographic information systems
+Finance: finance | financial | accounting | budgeting | taxation | tax return | interest rate | investment | financial statements | cash flow
+Law: law | legal | legislation | litigation | jurisdiction | case law | contract law | copyright | intellectual property
+Education: education | educational | teaching | curriculum | lesson planning | lesson plan | classroom | pedagogy | assessment criteria | student learning
+History: ~history | historical | archaeology | archeology | ancient history | medieval | oral history | primary sources
+Arts: visual arts | fine art | art history | illustration | sculpture | painting | drawing techniques | contemporary art | printmaking
+Entertainment: entertainment | cinema | filmmaking | television | theatre | theater | film review | popular music | music festival
+Philosophy: philosophy | philosophical | epistemology | metaphysics | ethics | moral philosophy | philosophy of science | philosophy of mind
+Mental Health: mental health | mental wellbeing | psychotherapy | anxiety | depression | burnout | cognitive behavioural therapy | cognitive behavioral therapy
+Neurodiversity: neurodiversity | neurodiverse | neurodivergence | neurodivergent | ADHD | autism | autistic | dyslexia | dyslexic | dyspraxia | dyscalculia | sensory processing | executive function
+Data Analysis: data analysis | data analytics | data visualisation | data visualization | statistical analysis | descriptive statistics | regression analysis | hypothesis testing | exploratory data analysis
+Communication: communication | correspondence | public speaking | presentation skills | meeting minutes | press release | stakeholder communication | email etiquette
+Project Management: project management | project planning | project plan | risk register | work breakdown structure | project scope | project schedule | project milestone | resource allocation
+Knowledge Management: knowledge management | knowledge base | knowledge graph | note taking | information architecture | personal knowledge management | document management | Obsidian
+AI: AI | artificial intelligence | generative AI | LLM | LLMs | large language model | large language models | language model | AI assistant | AI assistants
+Software Architecture: software architecture | software framework | application framework | design pattern | design patterns | microservice | microservices | distributed systems | dependency injection
+Python: Python | Python scripting | Python package | Python interpreter | PyPI | pipenv | virtualenv
+Cognitive Science: cognitive science | cognition | cognitive psychology | cognitive neuroscience | working memory | cognitive modelling | cognitive modeling
+Optimization: \boptimi[sz](?:ation|er|ers|ing|e|ed)\b | objective function | gradient descent | linear programming | search algorithm | constraint solver
+Servers and Infrastructure: web server | application server | server administration | system administration | load balancing | reverse proxy | virtual machine | network infrastructure
+Gaming: \b(?:games?|gaming|gamers?|gameplay|videogames?|esports)\b | multiplayer | single-player | single player | \b(?:MMORPGs?|RPGs?|roguelikes?)\b | level design | game mechanics | turn-based strategy | downloadable content | speedrunning | matchmaking
+Claude: Claude | Anthropic
+ChatGPT: ChatGPT | OpenAI | GPT
+DeepSeek: DeepSeek
+Programming: programming | coding | source code | debugging | compiler | function signature | software library | JavaScript | TypeScript | \bC\+\+(?!\w)
+Data Management: data management | database | databases | dataset | datasets | data governance | data quality | metadata | data warehouse | data engineering | SQL | JSON | CSV
+Machine Learning: machine learning | deep learning | neural network | neural networks | fine-tuning | fine tuning | reinforcement learning | supervised learning | model training | model inference | embeddings
+Software Development: software development | software engineering | version control | software release | code review | software testing | continuous integration | software deployment | Git
+Privacy: privacy | data protection | personal data | consent management | data retention | anonymisation | anonymization | data minimisation | data minimization
+Cloud Computing: cloud computing | cloud infrastructure | cloud storage | cloud deployment | serverless | cloud platform | Kubernetes | AWS | Azure"""
+
+
+# Each family represents one subject cue, including its spelling or plural variants.
+# Suggestions use only spellings observed in the selected scope's conversation titles.
+CATEGORY_CUES = {
+    "Accessibility": (r"screen readers?", r"assistive technology", r"keyboard navigation", r"alt text", r"web accessibility", r"colour contrast|color contrast"),
+    "Audio Production": (r"audio mixing", r"audio recording", r"audio editing", r"sound design", r"microphones?", r"audio mastering"),
+    "Cooking": (r"recipes?", r"baking", r"meal prep(?:aration)?", r"ingredients?", r"sourdough", r"cooking"),
+    "Customer Service": (r"customer support", r"customer service", r"support tickets?", r"customer complaints?", r"customer satisfaction"),
+    "Data Preparation": (r"data cleaning", r"data filtering", r"data preprocessing", r"data augmentation", r"deduplication", r"dataset preparation", r"data labell?ing"),
+    "Design Research": (r"usability testing", r"user interviews?", r"user research", r"interaction design", r"user experience", r"wireframes?"),
+    "Digital Preservation": (r"digital preservation", r"archival formats?", r"archive management", r"digital archiv(?:e|es|ing)", r"file format migration", r"backup strategies"),
+    "Energy Systems": (r"renewable energy", r"solar panels?", r"wind turbines?", r"energy storage", r"battery storage", r"electricity grids?"),
+    "Employment": (r"job applications?", r"job search", r"job interviews?", r"employment contracts?", r"salary negotiation", r"cover letters?"),
+    "Fitness": (r"strength training", r"workout routines?", r"exercise plans?", r"cardio workouts?", r"weight training", r"running plans?"),
+    "Gardening": (r"gardening", r"seedlings?", r"compost(?:ing)?", r"plant propagation", r"pruning", r"raised beds?"),
+    "Housing": (r"mortgages?", r"rental agreements?", r"housing benefits?", r"tenanc(?:y|ies)", r"property tax", r"housing costs?"),
+    "Information Retrieval": (r"search engines?", r"information retrieval", r"semantic search", r"full[- ]text search", r"vector search", r"search index(?:es)?"),
+    "Language Learning": (r"language learning", r"vocabulary practice", r"pronunciation", r"language immersion", r"verb conjugation", r"grammar exercises?"),
+    "Mobile Development": (r"mobile apps?", r"mobile development", r"android apps?", r"ios apps?", r"app stores?", r"mobile SDKs?"),
+    "Networking": (r"DNS", r"subnets?", r"routers?", r"network latency", r"packet loss", r"IP addresses", r"TCP/IP"),
+    "Photography": (r"photography", r"shutter speed", r"aperture", r"depth of field", r"focal lengths?", r"camera lenses"),
+    "Publishing": (r"manuscripts?", r"peer reviews?", r"peer[- ]reviewed", r"preprints?", r"bibliograph(?:y|ies)", r"citations?", r"journal submissions?"),
+    "Relational Databases": (r"PostgreSQL", r"SQLite", r"MySQL", r"relational databases?", r"database schema", r"SQL quer(?:y|ies)"),
+    "Robotics": (r"robotics", r"robotic arms?", r"actuators?", r"servo motors?", r"inverse kinematics", r"robot navigation"),
+    "Software Licensing": (r"software licen[cs](?:e|es|ing)", r"open[- ]source licen[cs](?:e|es|ing)", r"copyleft", r"GPL", r"permissive licen[cs]es?"),
+    "Software Testing": (r"unit tests?", r"integration tests?", r"regression tests?", r"test coverage", r"test automation", r"test suites?"),
+    "Transport": (r"public transit", r"public transport", r"railways?", r"cycling routes?", r"electric vehicles?", r"traffic congestion"),
+    "Travel": (r"itinerar(?:y|ies)", r"hotel reservations?", r"flight bookings?", r"travel insurance", r"travel plans?", r"sightseeing"),
+    "Web Development": (r"web development", r"frontend", r"backend", r"responsive design", r"web applications?", r"HTML", r"CSS"),
+}
+
+# Common title boilerplate carries little topical information on its own.
+TITLE_STOPWORDS = frozenset("""
+a about above after again against all also am an and any apart are around as ask at
+available back be because been before being below best between both but by can can't
+case changes check checking clarification clarify come comparison complete context could
+create creating current day days details did different discuss discussion do does doing
+done down during each either else end enough even every example examples explain
+explained explaining explanation few find finding first following for former from full
+further general get getting give given good got guide had has have having he help
+helping her here hers herself him himself his how however i if improve improving in
+including into intro introduction is issue issues it its itself just key know last
+latest like look looking main make making many may me might more most much must my
+myself need needed needs new next no nor now of off on once one only onto open or
+other our ours ourselves out over overview own part parts plan please point points
+previous problem process question questions quick really recent referring regarding
+related reply report request requests response results review revising right same
+second see several she should simple since so some something start step steps still
+such summarise summarize summary take task than that the their theirs them themselves
+then there therefore these they thing things this those through time title titled to
+today together too topic two under understanding until up update updated updates
+updating us usage use used user uses using various version versus very want was way
+ways we well were what when where whether which while who whom why will with within
+without work working would write writing year years yes yet you your yours yourself
+yourselves untitled conversation conversations chat chats
+""".split())
+
+
+class ConceptPatterns(dict):
+    """Compiled matchers together with the editable lines that produced them.
+
+    Each value matches titles. ``body_patterns`` leaves out terms marked ``~``, which
+    are too common in ordinary chat text, and is None when every term is marked.
+    """
+    def __init__(self):
+        super().__init__()
+        self.source_lines = {}
+        self.body_patterns = {}
+
+
+def concept_alternatives(expression):
+    """Split at top-level pipes, preserving regex groups and character classes."""
+    start = depth = 0
+    escaped = in_class = False
+    for index, char in enumerate(expression):
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif in_class:
+            in_class = char != "]"
+        elif char == "[":
+            in_class = True
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+        elif char == "|" and depth == 0:
+            yield expression[start:index].strip()
+            start = index + 1
+    yield expression[start:].strip()
+
+
+def compile_concepts(content, report_error=None):
+    """Compile editable keyword lists and regular expressions for title matching."""
+    concepts = ConceptPatterns()
+    lines = content.strip().splitlines()
+    if lines and lines[0] == "---" and "---" in lines[1:]:
+        lines = lines[lines.index("---", 1) + 1:]
+    for line in lines:
+        name, _, expression = line.partition(":")
+        name = name.strip()
+        if not name or name.startswith("#") or not expression.strip():
+            continue
+        branches = []
+        body_branches = []
+        for term in concept_alternatives(expression):
+            # A leading ~ marks a title-only term, such as "history" or "proof".
+            title_only = term.startswith("~")
+            term = term.removeprefix("~").strip()
+            if not term:
+                continue
+            if re.fullmatch(r"[\w'-]+(?:\s+[\w'-]+)*", term):
+                # Plain terms match whole words and allow variations in phrase spacing.
+                words = (re.escape(word) for word in term.split())
+                term = r"\b" + r"\s+".join(words) + r"\b"
+            branches.append(term)
+            if not title_only:
+                body_branches.append(term)
+        if branches:
+            try:
+                concepts[name] = re.compile("|".join(branches), re.IGNORECASE)
+                concepts.body_patterns[name] = (
+                    re.compile("|".join(body_branches), re.IGNORECASE) if body_branches else None)
+                concepts.source_lines[name] = line
+            except re.error as error:
+                if report_error is None:
+                    raise
+                report_error(f"Invalid regex for {name}: {error}")
+    return concepts
+
 
 class ChatInsightsApp:
     def __init__(self, root):
         self.root = root
-        self.root.title("ChatInsights v3 - AI Chat Analysis Tool (ChatGPT, Claude & Deepseek)")
-        self.root.geometry("900x700")
+        self.busy = False
+        self.root.title("ChatInsights v4 - ChatGPT, Claude & DeepSeek")
+        self.root.geometry("900x760")
         self.root.minsize(800, 600)
         
         # Default configuration
@@ -107,13 +551,22 @@ class ChatInsightsApp:
                 "light": {"bg": "#f0f0f0", "fg": "#333333", "button": "#e0e0e0", "highlight": "#4a86e8"}
             },
             "current_theme": "light",
-            "last_platform": "auto"  # auto, chatgpt, claude
+            "last_platform": "auto"  # auto, chatgpt, claude, deepseek
         }
         self.load_config()
         
         # Create main frame
         self.main_frame = ttk.Frame(root, padding="10")
         self.main_frame.pack(fill=tk.BOTH, expand=True)
+
+        ttk.Label(self.main_frame, text="ChatInsights v4 uses a new vault layout",
+                  font="TkHeadingFont").pack(anchor=tk.W, padx=5)
+        ttk.Label(
+            self.main_frame,
+            text="Choose a new output folder outside your existing vault and earlier ChatInsights output.\n"
+                 "To keep using the previous folder and filename layout, run Versions/chat-insights-app-V-3.1.py.",
+            justify=tk.LEFT, wraplength=740,
+        ).pack(anchor=tk.W, padx=5, pady=(2, 5))
         
         # Create notebook (tabs)
         self.notebook = ttk.Notebook(self.main_frame)
@@ -180,33 +633,37 @@ class ChatInsightsApp:
         frame.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
         
         # File selection
-        file_frame = ttk.LabelFrame(frame, text="AI Chat Export File (ChatGPT, Claude or Deepseek)")
-        file_frame.pack(fill=tk.X, pady=10)
-        
-        self.file_path_var = tk.StringVar()
-        if self.config["last_import_file"] and os.path.exists(self.config["last_import_file"]):
-            self.file_path_var.set(self.config["last_import_file"])
-        
-        file_entry = ttk.Entry(file_frame, textvariable=self.file_path_var, width=70)
-        file_entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=5, pady=5)
-        
-        browse_btn = ttk.Button(file_frame, text="Browse", command=self.browse_file)
-        browse_btn.pack(side=tk.RIGHT, padx=5, pady=5)
-        
-        # Platform selection
-        platform_frame = ttk.LabelFrame(frame, text="Platform Selection")
-        platform_frame.pack(fill=tk.X, pady=10)
-        
-        self.platform_var = tk.StringVar(value=self.config.get("last_platform", "auto"))
-        
-        ttk.Radiobutton(platform_frame, text="Auto-detect", variable=self.platform_var, value="auto").pack(side=tk.LEFT, padx=10, pady=5)
-        ttk.Radiobutton(platform_frame, text="ChatGPT", variable=self.platform_var, value="chatgpt").pack(side=tk.LEFT, padx=10, pady=5)
-        ttk.Radiobutton(platform_frame, text="Claude", variable=self.platform_var, value="claude").pack(side=tk.LEFT, padx=10, pady=5)
-        ttk.Radiobutton(platform_frame, text="Deepseek", variable=self.platform_var, value="deepseek").pack(side=tk.LEFT, padx=10, pady=5)
-        
-        # Platform info label
-        self.platform_info = ttk.Label(platform_frame, text="", foreground="blue")
-        self.platform_info.pack(side=tk.RIGHT, padx=10, pady=5)
+        file_frame = ttk.LabelFrame(frame, text="Chat exports · ChatGPT, Claude and DeepSeek")
+        file_frame.pack(fill=tk.X, pady=5)
+        file_buttons = ttk.Frame(file_frame)
+        file_buttons.pack(fill=tk.X, padx=5, pady=4)
+        ttk.Button(file_buttons, text="Add JSON Files…", command=self.browse_file).pack(side=tk.LEFT)
+        ttk.Button(file_buttons, text="Add Folder…", command=self.browse_source_folder).pack(side=tk.LEFT, padx=5)
+        ttk.Button(file_buttons, text="Remove Selected", command=self.remove_sources).pack(side=tk.LEFT)
+        ttk.Label(file_buttons, text="Folders include subfolders.").pack(side=tk.RIGHT)
+
+        file_list = ttk.Frame(file_frame)
+        file_list.pack(fill=tk.X, padx=5, pady=2)
+        self.source_list = tk.Listbox(file_list, height=4, selectmode=tk.EXTENDED, exportselection=False)
+        scroll = ttk.Scrollbar(file_list, orient=tk.VERTICAL, command=self.source_list.yview)
+        self.source_list.configure(yscrollcommand=scroll.set)
+        scroll.pack(side=tk.RIGHT, fill=tk.Y)
+        self.source_list.pack(fill=tk.X, expand=True)
+        # refresh_source_controls returns this to auto unless exactly one file is selected.
+        saved_platform = self.config.get("last_platform", "auto")
+        if saved_platform not in ("auto", "chatgpt", "claude", "deepseek"):
+            saved_platform = "auto"
+        self.platform_var = tk.StringVar(value=saved_platform)
+        platform_frame = ttk.Frame(file_frame)
+        platform_frame.pack(fill=tk.X, padx=5, pady=4)
+        ttk.Label(platform_frame, text="Provider (single file only)").pack(side=tk.LEFT)
+        self.provider_box = ttk.Combobox(platform_frame, textvariable=self.platform_var, width=10,
+                                         values=("auto", "chatgpt", "claude", "deepseek"), state="readonly")
+        self.provider_box.pack(side=tk.LEFT, padx=5)
+        self.source_count = ttk.Label(platform_frame)
+        self.source_count.pack(side=tk.RIGHT)
+        saved = self.config.get("import_sources", [self.config.get("last_import_file", "")])
+        self.add_sources(path for path in saved if path and os.path.exists(path))
         
         # Processing options
         options_frame = ttk.LabelFrame(frame, text="Processing Options")
@@ -248,11 +705,10 @@ class ChatInsightsApp:
         buttons_frame = ttk.Frame(frame)
         buttons_frame.pack(fill=tk.X, pady=10)
         
-        self.process_btn = ttk.Button(buttons_frame, text="Process AI Export", command=self.process_export)
-        self.process_btn.pack(side=tk.LEFT, padx=5)
-        
-        self.analyze_btn = ttk.Button(buttons_frame, text="Process & Analyze Concepts", command=self.process_and_analyze)
+        self.analyze_btn = ttk.Button(buttons_frame, text="Build Obsidian Vault", command=self.process_and_analyze)
         self.analyze_btn.pack(side=tk.LEFT, padx=5)
+        self.process_btn = ttk.Button(buttons_frame, text="Export Data Only", command=self.process_export)
+        self.process_btn.pack(side=tk.LEFT, padx=5)
         
         # Log output
         log_frame = ttk.LabelFrame(frame, text="Process Log")
@@ -269,51 +725,105 @@ class ChatInsightsApp:
         self.result_text.pack(padx=10, pady=10)
         
         self.open_output_btn = ttk.Button(results_frame, text="Open Output Folder", command=self.open_output)
-        self.open_output_btn.pack(pady=5)
+        self.open_output_btn.pack(side=tk.LEFT, padx=5, pady=5)
         self.open_output_btn.config(state=tk.DISABLED)
+        self.import_vault_btn = ttk.Button(results_frame, text="Open Obsidian Vault", command=self.open_obsidian, state=tk.DISABLED)
+        self.import_vault_btn.pack(side=tk.LEFT, padx=5, pady=5)
     
     def detect_platform(self, data):
-        """Detect whether the JSON is from ChatGPT, Claude or Deepseek"""
+        """Identify conversation payloads by their structure, including single sessions."""
         if isinstance(data, list):
-            if len(data) > 0 and isinstance(data[0], dict):
-                first_item = data[0]
-                
-                # Check for Deepseek first - has mapping with messages that use 'fragments'
-                if 'mapping' in first_item:
-                    mapping = first_item.get('mapping', {})
-                    for key, node in mapping.items():
-                        if isinstance(node, dict) and 'message' in node:
-                            msg = node.get('message')
-                            if isinstance(msg, dict) and 'fragments' in msg:
-                                return "deepseek"
-                    # If no fragments found, it's ChatGPT format
+            for record in data:
+                platform = self.detect_platform(record)
+                if platform != "unknown":
+                    return platform
+            return "unknown"
+        if not isinstance(data, dict):
+            return "unknown"
+        if isinstance(data.get("conversations"), list):
+            return self.detect_platform(data["conversations"])
+        if isinstance(data.get("chat_messages"), (dict, list)):
+            return "claude"
+
+        mapping = data.get("mapping")
+        if isinstance(mapping, dict):
+            if "inserted_at" in data:
+                return "deepseek"
+            if "current_node" in data or "conversation_id" in data:
+                return "chatgpt"
+            for node in mapping.values():
+                message = node.get("message") if isinstance(node, dict) else None
+                if isinstance(message, dict) and "fragments" in message:
+                    return "deepseek"
+                if isinstance(message, dict) and "author" in message and "content" in message:
                     return "chatgpt"
-                
-                # Check for conversation_id (ChatGPT)
-                if 'conversation_id' in first_item:
-                    return "chatgpt"
-                
-                # Check for Claude structure - look for uuid and chat_messages
-                if 'uuid' in first_item:
-                    if 'chat_messages' in first_item or 'name' in first_item:
-                        return "claude"
-                        
-        elif isinstance(data, dict):
-            if 'conversations' in data:
-                return self.detect_platform(data['conversations'])
-        
-        # Try to detect by message structure
-        try:
-            if isinstance(data, list) and len(data) > 0:
-                first_item = data[0]
-                if 'chat_messages' in first_item and isinstance(first_item['chat_messages'], list):
-                    return "claude"
-                if 'uuid' in first_item and ('created_at' in first_item or 'updated_at' in first_item):
-                    return "claude"
-        except:
-            pass
-        
+
+        messages = data.get("messages")
+        if isinstance(messages, list):
+            if "current_message_id" in data or any(
+                isinstance(message, dict) and "fragments" in message for message in messages
+            ):
+                return "deepseek"
+        if "uuid" in data and any(
+            key in data for key in ("messages", "message_history", "history", "chat")
+        ):
+            return "claude"
         return "unknown"
+
+    def normalize_conversation(self, platform, raw):
+        """Extract the shared fields used for sorting, transcript and training exports."""
+        if platform == "chatgpt":
+            created = _export_time(raw.get("create_time"))
+            updated = _export_time(raw.get("update_time"))
+            prompt_order = []
+            messages = self.get_chatgpt_messages(raw, prompt_order)
+            model = self.get_chatgpt_model_slug(raw)
+            title = raw.get("title")
+        elif platform == "claude":
+            created = _export_time(raw.get("created_at"))
+            updated = _export_time(raw.get("updated_at"))
+            turns = []
+            messages = self.get_claude_messages(raw, turns)
+            model = raw.get("model") or "Claude"
+            title = raw.get("name")
+        elif platform == "deepseek":
+            created = _export_time(raw.get("inserted_at"))
+            updated = _export_time(raw.get("updated_at"))
+            turns = []
+            messages = self.get_deepseek_messages(raw, turns)
+            model = self.get_deepseek_model(raw)
+            title = raw.get("title")
+        else:
+            return None
+
+        summary = raw.get("summary")
+        if not isinstance(summary, str) or not summary.strip():
+            summary = ""
+        if (not messages and not summary) or (created is None and updated is None):
+            return None
+        if not title and messages:
+            first_message = next(
+                (message for message in messages if message["author"] == self.config["user_name"]),
+                messages[0],
+            )
+            first_text = first_message["text"].strip()
+            if first_message.get("kind") == "attachment":
+                first_text = first_text.splitlines()[0]
+            title = first_text[:50] + ("..." if len(first_text) > 50 else "")
+        conversation = {
+            "title": " ".join(str(title or "Untitled").splitlines()).strip() or "Untitled",
+            "create_time": (created or updated).isoformat(timespec="microseconds"),
+            "update_time": (updated or created).isoformat(timespec="microseconds"),
+            "model": model,
+            "messages": messages,
+        }
+        if summary or platform == "claude":
+            conversation["summary"] = summary
+        if platform in ("claude", "deepseek"):
+            conversation["turns"] = turns
+        if platform == "chatgpt":
+            conversation["_source_prompts"] = prompt_order
+        return conversation
     
     def create_concepts_tab(self):
         """Create concept tracking tab"""
@@ -324,18 +834,17 @@ class ChatInsightsApp:
         info_frame = ttk.LabelFrame(frame, text="Concept Tracker")
         info_frame.pack(fill=tk.X, pady=10)
         
-        info_text = """
-The Concept Tracker analyzes your conversations to identify key topics and how they evolve over time.
-It generates an Obsidian-compatible vault with concept notes, maps of content, and dashboards.
-
-Works with ChatGPT, Claude, and Deepseek conversation exports!
-
-Once you've processed your AI export, you can run the concept tracker to:
-1. Identify recurring themes and topics in your conversations
-2. Track how concepts evolve over time
-3. Discover relationships between different concepts
-4. Generate a knowledge graph of your AI interactions
-        """
+        info_text = (
+            "The tracker matches these patterns against each conversation's title and six "
+            "1,500-character windows spread across its dialogue. In the dialogue, a concept must "
+            "appear in at least two windows, or once in a short chat. Start a word with ~ to match "
+            "it in titles only, for words that are common in ordinary chat, such as ~history. "
+            "Open Concepts-MOC.md "
+            "in your vault for the combined results, or choose a provider from that index to see "
+            "its concept notes and dashboard.\n\n"
+            "To try the suggestions for a collection, copy the proposed tracker from its "
+            "Recurring-Terms.md into the editor below, then run the tracker again."
+        )
         
         info_label = ttk.Label(info_frame, text=info_text, wraplength=600, justify=tk.LEFT)
         info_label.pack(padx=10, pady=10)
@@ -347,21 +856,7 @@ Once you've processed your AI export, you can run the concept tracker to:
         self.concepts_text = scrolledtext.ScrolledText(concepts_frame, height=10)
         self.concepts_text.pack(fill=tk.BOTH, expand=True, padx=5, pady=5)
         
-        # Add default concepts
-        default_concepts = """
-AI: \\bAI\\b|Artificial Intelligence|GPT|Claude|LLM|Language Model|Deepseek
-Claude: \\bClaude\\b|Anthropic
-ChatGPT: \\bChatGPT\\b|\\bGPT\\b|OpenAI
-Deepseek: \\bDeepseek\\b|\\bDeepSeek\\b
-Programming: Python|JavaScript|Code|Programming|Script|Function|API
-Framework: Framework|Library|Architecture|Structure|System
-Data: Data|Database|CSV|JSON|Analysis|Dataset
-Machine Learning: Machine Learning|ML|Training|Model|Neural|Deep Learning
-Development: Development|Software|Application|Project|Build
-Security: Security|Privacy|Encryption|Authentication|Safety
-Cloud: Cloud|AWS|Azure|Google Cloud|Deployment
-        """
-        self.concepts_text.insert(tk.END, default_concepts.strip())
+        self.concepts_text.insert(tk.END, DEFAULT_CONCEPTS.strip())
         
         # Run tracker button
         buttons_frame = ttk.Frame(frame)
@@ -391,17 +886,8 @@ Cloud: Cloud|AWS|Azure|Google Cloud|Deployment
         info_frame = ttk.LabelFrame(frame, text="Training Data Generation")
         info_frame.pack(fill=tk.X, pady=10)
         
-        info_text = """
-This tool can generate instruction-response pairs from your conversations for fine-tuning your own LLM models.
-The training data is exported in JSONL format, with each line containing an instruction and its corresponding response.
-
-Supports ChatGPT, Claude, and Deepseek conversation formats!
-
-You can use this data to:
-1. Fine-tune existing LLM models to respond more like your assistant
-2. Create a personalized AI assistant that reflects your interaction style
-3. Train specialized models for specific domains based on your conversations
-        """
+        info_text = ("Export user instructions and assistant responses for one provider or the whole collection. "
+                     "Mixed imports also include a ready-made training_data.jsonl in each provider’s data folder.")
         
         info_label = ttk.Label(info_frame, text=info_text, wraplength=600, justify=tk.LEFT)
         info_label.pack(padx=10, pady=10)
@@ -409,6 +895,13 @@ You can use this data to:
         # Options
         options_frame = ttk.LabelFrame(frame, text="Training Data Options")
         options_frame.pack(fill=tk.X, pady=10)
+
+        provider_frame = ttk.Frame(options_frame)
+        provider_frame.pack(fill=tk.X, padx=5, pady=5)
+        ttk.Label(provider_frame, text="Conversations from").pack(side=tk.LEFT, padx=5)
+        self.training_provider_var = tk.StringVar(value="All providers")
+        ttk.Combobox(provider_frame, textvariable=self.training_provider_var, state="readonly",
+                     values=("All providers", *PROVIDER_NAMES.values()), width=15).pack(side=tk.LEFT, padx=5)
         
         # Minimum conversation length
         min_len_frame = ttk.Frame(options_frame)
@@ -462,10 +955,9 @@ You can use this data to:
         
         ttk.Label(path_frame, text="Default Output Folder:").grid(row=0, column=0, padx=5, pady=5, sticky=tk.W)
         
-        default_output_var = tk.StringVar(value=self.config["output_dir"])
-        ttk.Entry(path_frame, textvariable=default_output_var, width=50).grid(row=0, column=1, padx=5, pady=5, sticky=tk.W)
+        ttk.Entry(path_frame, textvariable=self.output_dir_var, width=50).grid(row=0, column=1, padx=5, pady=5, sticky=tk.W)
         
-        ttk.Button(path_frame, text="Browse", command=lambda: self.browse_dir(default_output_var)).grid(row=0, column=2, padx=5, pady=5)
+        ttk.Button(path_frame, text="Browse", command=self.browse_output_dir).grid(row=0, column=2, padx=5, pady=5)
         
         # Action buttons
         buttons_frame = ttk.Frame(frame)
@@ -479,7 +971,7 @@ You can use this data to:
         about_frame.pack(fill=tk.X, pady=10)
         
         about_text = """
-ChatInsights v3.0
+ChatInsights v4.0
 A tool for analyzing and extracting insights from your AI chat conversations.
 
 Now supports ChatGPT, Claude, and Deepseek conversation exports!
@@ -500,397 +992,587 @@ Features:
 - Automatic model identification in output headers
 
 v3 Improvements by GitHub Copilot (Claude Opus 4.5)
+v4 Improvements by OpenAI Codex (GPT-6.2 Astra)
         """
         
         about_label = ttk.Label(about_frame, text=about_text, wraplength=600, justify=tk.LEFT)
         about_label.pack(padx=10, pady=10)
 
+    def add_sources(self, paths):
+        existing = {Path(p) for p in self.source_list.get(0, tk.END)}
+        for path in paths:
+            path = Path(path).resolve()
+            if path not in existing:
+                self.source_list.insert(tk.END, str(path))
+                existing.add(path)
+        self.refresh_source_controls()
+
+    def refresh_source_controls(self):
+        paths = self.source_list.get(0, tk.END)
+        single_file = len(paths) == 1 and Path(paths[0]).is_file()
+        if not single_file:
+            self.platform_var.set("auto")
+        self.provider_box.configure(state="readonly" if single_file else tk.DISABLED)
+        self.source_count.configure(text=f"{len(paths)} source{'s' if len(paths) != 1 else ''} selected")
+
     def browse_file(self):
-        """Open file dialog to select conversations.json"""
-        filename = filedialog.askopenfilename(
-            title="Select AI Export File (ChatGPT or Claude)",
-            filetypes=(("JSON files", "*.json"), ("All files", "*.*"))
+        paths = filedialog.askopenfilenames(
+            title="Add chat export files", filetypes=(("JSON files", "*.json"),)
         )
-        if filename:
-            self.file_path_var.set(filename)
-            self.config["last_import_file"] = filename
-            self.save_config()
-            
-            # Try to auto-detect platform
-            try:
-                with open(filename, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                platform = self.detect_platform(data)
-                if platform != "unknown":
-                    self.platform_var.set(platform)
-                    self.platform_info.config(text=f"Detected: {platform.upper()}")
-                else:
-                    self.platform_info.config(text="Unable to auto-detect, please select manually")
-            except Exception as e:
-                self.platform_info.config(text="Error reading file")
-    
+        self.add_sources(paths)
+
+    def browse_source_folder(self):
+        path = filedialog.askdirectory(title="Add an export folder and its subfolders")
+        if path:
+            self.add_sources([path])
+
+    def remove_sources(self):
+        for index in reversed(self.source_list.curselection()):
+            self.source_list.delete(index)
+        self.refresh_source_controls()
+
     def browse_output_dir(self):
         """Open directory dialog to select output location"""
-        directory = filedialog.askdirectory(title="Select Output Directory")
+        if self.busy:
+            return
+        directory = filedialog.askdirectory(title="Choose a new output folder for ChatInsights v4")
         if directory:
             self.output_dir_var.set(directory)
             self.config["output_dir"] = directory
             self.save_config()
     
-    def browse_dir(self, var):
-        """Generic directory browser that updates a StringVar"""
-        directory = filedialog.askdirectory()
-        if directory:
-            var.set(directory)
-    
     def log(self, message):
-        """Add message to log and scroll to end"""
+        if threading.current_thread() is not threading.main_thread():
+            self.root.after(0, self.log, message)
+            return
         self.log_text.insert(tk.END, f"{message}\n")
         self.log_text.see(tk.END)
-        self.root.update_idletasks()
-    
-    def update_status(self, message):
-        """Update status bar"""
-        self.status_var.set(message)
-        self.root.update_idletasks()
-    
-    def process_export(self):
-        """Process the AI export file"""
-        file_path = self.file_path_var.get()
-        if not file_path or not os.path.exists(file_path):
-            messagebox.showerror("Error", "Please select a valid AI export file")
+
+    def run_job(self, label, work, finished):
+        """Keep long-running work off Tk's event loop and report completion once."""
+        if self.busy:
             return
-        
-        # Update config
-        self.config["output_dir"] = self.output_dir_var.get()
-        self.config["user_name"] = self.user_name_var.get()
-        self.config["assistant_name"] = self.assistant_name_var.get()
-        self.config["system_name"] = self.system_name_var.get()
-        self.config["last_platform"] = self.platform_var.get()
-        self.save_config()
-        
-        # Run in a separate thread to keep UI responsive
-        self.process_btn.config(state=tk.DISABLED)
-        self.analyze_btn.config(state=tk.DISABLED)
-        
-        processing_thread = threading.Thread(target=self._process_export_thread, args=(file_path,))
-        processing_thread.daemon = True
-        processing_thread.start()
-    
-    def process_and_analyze(self):
-        """Process export and then run concept tracker"""
-        file_path = self.file_path_var.get()
-        if not file_path or not os.path.exists(file_path):
-            messagebox.showerror("Error", "Please select a valid AI export file")
-            return
-        
-        # Update config
-        self.config["output_dir"] = self.output_dir_var.get()
-        self.config["user_name"] = self.user_name_var.get()
-        self.config["assistant_name"] = self.assistant_name_var.get()
-        self.config["system_name"] = self.system_name_var.get()
-        self.config["last_platform"] = self.platform_var.get()
-        self.save_config()
-        
-        # Run in a separate thread to keep UI responsive
-        self.process_btn.config(state=tk.DISABLED)
-        self.analyze_btn.config(state=tk.DISABLED)
-        
-        processing_thread = threading.Thread(target=self._process_and_analyze_thread, args=(file_path,))
-        processing_thread.daemon = True
-        processing_thread.start()
-    
-    def _process_export_thread(self, file_path):
-        """Background thread for processing exports"""
-        try:
-            self.update_status("Processing AI export...")
-            self.log("Starting to process AI export file...")
-            
-            output_dir = self.config["output_dir"]
-            data_dir = os.path.join(output_dir, "data")
-            os.makedirs(data_dir, exist_ok=True)
-            
-            # Load the export
-            with open(file_path, 'r', encoding='utf-8') as f:
-                conversations_data = json.load(f)
-            
-            # Detect platform
-            platform = self.platform_var.get()
-            if platform == "auto":
-                platform = self.detect_platform(conversations_data)
-                self.log(f"Auto-detected platform: {platform}")
-            
-            if platform == "unknown":
-                self.log("Unable to detect platform. Please select manually.")
-                messagebox.showerror("Error", "Unable to detect export format. Please select the platform manually.")
-                self.process_btn.config(state=tk.NORMAL)
-                self.analyze_btn.config(state=tk.NORMAL)
+        self.busy = True
+        for button in (self.process_btn, self.analyze_btn, self.run_tracker_btn, self.generate_btn):
+            button.configure(state=tk.DISABLED)
+        self.notebook.tab(self.settings_tab, state="disabled")
+        self.status_var.set(label)
+
+        def complete(result, error):
+            self.busy = False
+            for button in (self.process_btn, self.analyze_btn, self.run_tracker_btn, self.generate_btn):
+                button.configure(state=tk.NORMAL)
+            self.notebook.tab(self.settings_tab, state="normal")
+            if error:
+                self.log(error)
+                self.status_var.set("Processing failed")
+                messagebox.showerror("ChatInsights", error)
                 return
-            
-            # Process conversations based on platform
-            self.log(f"Processing {platform.upper()} export with {len(conversations_data) if isinstance(conversations_data, list) else 'unknown number of'} conversations...")
-            
-            if platform == "chatgpt":
-                created_dirs, pruned_data = self.process_chatgpt_conversations(conversations_data, data_dir)
-            elif platform == "deepseek":
-                created_dirs, pruned_data = self.process_deepseek_conversations(conversations_data, data_dir)
-            else:  # claude
-                created_dirs, pruned_data = self.process_claude_conversations(conversations_data, data_dir)
-            
-            # Create training pairs
-            self.log("Generating training data pairs...")
-            training_pairs = self.create_training_pairs(pruned_data, os.path.join(data_dir, "training_data.jsonl"))
-            
-            # Generate conversation titles file for concept tracker
-            self.log("Generating conversation titles file for concept tracker...")
-            titles_file = self.generate_conversation_titles(data_dir)
-            
-            self.log("Processing complete!")
-            self.log(f"Processed {len(created_dirs)} conversations")
-            self.log(f"Created files in {len(set([info['directory'] for info in created_dirs]))} directories")
-            self.log(f"Generated {len(training_pairs)} training data pairs")
-            
-            # Update result
-            self.result_text.config(text=f"Successfully processed {len(created_dirs)} {platform.upper()} conversations. " +
-                                      f"Generated {len(training_pairs)} training pairs and prepared data for concept tracking.")
-            
-            # Enable buttons
-            self.open_output_btn.config(state=tk.NORMAL)
-            self.process_btn.config(state=tk.NORMAL)
-            self.analyze_btn.config(state=tk.NORMAL)
-            self.run_tracker_btn.config(state=tk.NORMAL)
-            self.generate_btn.config(state=tk.NORMAL)
-            
-            self.update_status("Processing complete")
-            
-        except Exception as e:
-            self.log(f"Error: {str(e)}")
-            messagebox.showerror("Error", f"An error occurred while processing: {str(e)}")
-            self.process_btn.config(state=tk.NORMAL)
-            self.analyze_btn.config(state=tk.NORMAL)
-            self.update_status("Processing failed")
-    
-    def _process_and_analyze_thread(self, file_path):
-        """Background thread for processing exports and running concept tracker"""
-        try:
-            # First process the export
-            self._process_export_thread(file_path)
-            
-            # Then run the concept tracker
-            self.notebook.select(1)  # Switch to concept tracker tab
-            self.run_concept_tracker()
-            
-        except Exception as e:
-            self.log(f"Error: {str(e)}")
-            messagebox.showerror("Error", f"An error occurred: {str(e)}")
-            self.process_btn.config(state=tk.NORMAL)
-            self.analyze_btn.config(state=tk.NORMAL)
-            self.update_status("Processing failed")
-    
-    def parse_concept_regex(self, content):
-        """Parse the Concept-regex.md format into concept patterns"""
-        concepts = {}
-        lines = content.strip().split('\n')
-        
-        for line in lines:
-            line = line.strip()
-            if not line or line.startswith('#'):
-                continue
-                
-            if ':' in line:
-                concept_name, patterns = line.split(':', 1)
-                concept_name = concept_name.strip()
-                pattern_text = patterns.strip()
-                
-                # Clean up the pattern - add word boundaries and handle pipes
-                pattern_parts = []
-                for part in pattern_text.split('|'):
-                    part = part.strip()
-                    if part and not part.startswith('\\b') and not part.endswith('\\b'):
-                        # Add word boundaries for standalone terms
-                        if ' ' not in part:  # Single word
-                            part = f'\\b{part}\\b'
-                        else:  # Multi-word phrase
-                            part = part.replace(' ', '\\s+')
-                    pattern_parts.append(part)
-                
-                if pattern_parts:
-                    try:
-                        final_pattern = '|'.join(pattern_parts)
-                        concepts[concept_name] = re.compile(final_pattern, re.I)
-                    except re.error as e:
-                        self.log(f"Invalid regex for {concept_name}: {e}")
-        
-        return concepts
-    
-    def run_concept_tracker(self):
-        """Run the concept tracker on processed data"""
-        data_dir = os.path.join(self.config["output_dir"], "data")
-        titles_file = os.path.join(data_dir, "conversation_titles.txt")
-        
-        if not os.path.exists(titles_file):
-            messagebox.showerror("Error", "Conversation titles file not found. Please process the AI export first.")
-            return
-        
-        # Get custom concepts from UI using the new parser
-        concepts_text = self.concepts_text.get("1.0", tk.END).strip()
-        custom_concepts = self.parse_concept_regex(concepts_text)
-        
-        if not custom_concepts:
-            messagebox.showwarning("Warning", "No valid concepts found. Using default concepts.")
-            custom_concepts = None
-        
-        # Run in a separate thread
-        self.run_tracker_btn.config(state=tk.DISABLED)
-        
-        tracking_thread = threading.Thread(target=self._concept_tracker_thread, args=(titles_file, custom_concepts))
-        tracking_thread.daemon = True
-        tracking_thread.start()
-    
-    def _concept_tracker_thread(self, titles_file, custom_concepts):
-        """Background thread for concept tracking"""
-        try:
-            self.update_status("Running concept tracker...")
-            self.log("Starting concept tracking analysis...")
-            
-            obsidian_dir = os.path.join(self.config["output_dir"], "Obsidian", "Concepts")
-            os.makedirs(obsidian_dir, exist_ok=True)
-            
-            # Create and run tracker
-            tracker = self.ConceptTracker(custom_concepts)
-            results = tracker.process(titles_file, obsidian_dir)
-            
-            # Display results
-            self.stats_text.delete("1.0", tk.END)
-            self.stats_text.insert(tk.END, f"Processed {results['conversations']} conversations\n")
-            self.stats_text.insert(tk.END, f"Orphaned conversations: {results['orphaned']}\n\n")
-            self.stats_text.insert(tk.END, "Concept mentions:\n")
-            
-            for concept, count in sorted(results['concepts'].items(), key=lambda x: x[1], reverse=True):
-                if count > 0:
-                    self.stats_text.insert(tk.END, f"- {concept}: {count} mentions\n")
-            
-            self.stats_text.insert(tk.END, "\nAdditional terms found:\n")
-            for term, count in sorted(results['additional_terms'].items(), key=lambda x: x[1], reverse=True)[:15]:
-                self.stats_text.insert(tk.END, f"- {term}: {count} occurrences\n")
-            
-            self.log("Concept tracking complete!")
-            self.open_obsidian_btn.config(state=tk.NORMAL)
-            self.run_tracker_btn.config(state=tk.NORMAL)
+            finished(result)
 
-            # Copy conversations to Obsidian
+        def worker():
             try:
-                data_dir_for_copy = os.path.join(self.config["output_dir"], "data")
-                self.copy_conversations_to_obsidian(data_dir_for_copy, obsidian_dir)
-                self.update_status("Concept tracking and conversation copy complete")
-            except Exception as copy_e:
-                self.log(f"Error copying conversations to Obsidian: {copy_e}")
-                self.update_status("Concept tracking complete, but conversation copy failed")
-            
-        except Exception as e:
-            self.log(f"Error in concept tracker: {str(e)}")
-            messagebox.showerror("Error", f"An error occurred in concept tracker: {str(e)}")
-            self.run_tracker_btn.config(state=tk.NORMAL)
-            self.update_status("Concept tracking failed")
+                result = work()
+            except Exception as exc:
+                self.root.after(0, complete, None, str(exc) or type(exc).__name__)
+            else:
+                self.root.after(0, complete, result, None)
 
-    def copy_conversations_to_obsidian(self, data_dir, obsidian_dir):
-        """Copy .txt conversation files to Obsidian vault as .md files"""
-        self.log("Copying conversation logs to Obsidian vault...")
-        source_data_dir = data_dir
-        target_obsidian_convos_dir = os.path.join(obsidian_dir, "Conversations") 
-        os.makedirs(target_obsidian_convos_dir, exist_ok=True)
-        
-        copied_count = 0
-        skipped_count = 0
-        for root, _, files in os.walk(source_data_dir):
-            # Skip the cleanup directory
-            if "_empty_untitled_cleanup" in root:
-                continue
-            for file in files:
-                if file.endswith(".txt") and file not in ["conversation_titles.txt", "training_data.txt"]:
-                    # Skip empty untitled files
-                    src_path = os.path.join(root, file)
-                    if 'untitled' in file.lower() and os.path.getsize(src_path) == 0:
+        threading.Thread(target=worker, daemon=True).start()
+
+    def process_export(self):
+        self.start_import(build_vault=False)
+
+    def process_and_analyze(self):
+        self.start_import(build_vault=True)
+
+    def start_import(self, build_vault):
+        sources = list(self.source_list.get(0, tk.END))
+        output = self.output_dir_var.get().strip()
+        if not sources or not output:
+            messagebox.showerror("ChatInsights", "Select at least one export file or folder and an output directory.")
+            return
+        output = str(Path(output).expanduser().resolve())
+        platform = self.platform_var.get()
+        self.config.update(output_dir=output, import_sources=sources, user_name=self.user_name_var.get(),
+                           assistant_name=self.assistant_name_var.get(), system_name=self.system_name_var.get(),
+                           last_platform=platform)
+        self.save_config()
+        concepts = self.parse_concept_regex(self.concepts_text.get("1.0", tk.END)) if build_vault else None
+        self.run_job(
+            "Building vault…" if build_vault else "Exporting data…",
+            lambda: self.build_export(sources, output, build_vault, concepts or None, platform),
+            lambda result: self.import_finished(result, output),
+        )
+
+    def build_export(self, sources, output_dir, build_vault=True, concepts=None, platform="auto"):
+        """Build one complete batch on disk, then publish the finished directories."""
+        output = Path(output_dir).resolve()
+        paths = export_files(sources)
+        selected = {Path(source).resolve() for source in sources if Path(source).is_file()}
+        if len(paths) != 1:
+            platform = "auto"
+        output.mkdir(parents=True, exist_ok=True)
+        self.log(f"Reading {len(paths)} JSON files…")
+        with tempfile.TemporaryDirectory(dir=output, prefix=".chatinsights-") as staging:
+            stage = Path(staging)
+            data = stage / "data"
+            data.mkdir()
+            with tempfile.TemporaryFile(dir=stage) as spool:
+                records, counts = self.read_batch(paths, platform, spool, selected)
+                if not records:
+                    raise ValueError("No conversations with readable content and dates were found in the selected JSON files.")
+                self.log(f"Writing {len(records)} conversations…")
+                titles_file, pairs = self.write_batch(records, spool, data)
+            stats = None
+            if build_vault:
+                stats = self.analyze_vault(titles_file, stage / "Obsidian" / "Concepts", concepts)
+            destination = self.publish_export(stage, output)
+        return dict(counts, conversations=len(records), pairs=pairs, stats=stats, output=str(destination))
+
+    def read_batch(self, paths, platform, spool, selected=()):
+        records = {}
+        # Some split ChatGPT exports omit recipients and channels. Older snapshots
+        # can identify the same message as a tool call even on a different branch.
+        known_kinds = {}
+        duplicates = unreadable = sidecars = 0
+        for index, path in enumerate(paths, 1):
+            recognized = False
+            if index == 1 or index % 50 == 0 or path.stat().st_size >= 16 * 1024**2:
+                self.log(f"Reading {index}/{len(paths)} · {path.name}")
+            try:
+                for raw in iter_export_records(path):
+                    provider = self.detect_platform(raw) if platform == "auto" else platform
+                    if provider == "unknown":
                         continue
-                    
-                    relative_path = os.path.relpath(root, source_data_dir)
-                    target_subdir = os.path.join(target_obsidian_convos_dir, relative_path)
-                    os.makedirs(target_subdir, exist_ok=True)
-                    
-                    dest_filename = file[:-4] + ".md"
-                    dest_path = os.path.join(target_subdir, dest_filename)
-                    
-                    try:
-                        shutil.copy2(src_path, dest_path) 
-                        copied_count += 1
-                    except Exception as e:
-                        self.log(f"Error copying {file}: {e}")
-                        skipped_count += 1
-                        
-        self.log(f"Copied {copied_count} conversation files to {target_obsidian_convos_dir}.")
-        if skipped_count > 0:
-             self.log(f"Skipped {skipped_count} files due to errors.")
+                    recognized = True
+                    source_id = raw.get("conversation_id") or raw.get("uuid") or raw.get("id")
+                    if provider == "chatgpt" and source_id:
+                        marks = self.chatgpt_message_kinds(raw)
+                        if marks:
+                            known_kinds.setdefault((provider, str(source_id)), {}).update(marks)
+                    conv = self.normalize_conversation(provider, raw)
+                    if conv is None:
+                        unreadable += 1
+                        continue
+                    conv["provider"] = provider
+                    blob = json.dumps(conv, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                    key = (provider, str(source_id) if source_id else hashlib.sha256(blob).hexdigest())
+                    # When snapshots share an update time, prefer the identified model,
+                    # then the more complete transcript. Sorted input paths break ties.
+                    has_model = str(conv["model"]).casefold() != provider
+                    rank_size = len(blob)
+                    if provider in ("chatgpt", "deepseek"):
+                        # New block classifications and native IDs are metadata, not
+                        # additional transcript content. Keep the previous tie-break.
+                        transcript = {k: v for k, v in conv.items() if k not in ("turns", "_source_prompts")}
+                        transcript["messages"] = [{"author": m["author"], "text": m["text"]} for m in conv["messages"]]
+                        rank_size = len(json.dumps(transcript, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                    current = StoredConversation(conv["create_time"], conv["update_time"], has_model, len(blob), spool.tell(), rank_size)
+                    previous = records.get(key)
+                    if previous is not None:
+                        duplicates += 1
+                        if (previous.updated, previous.has_model, previous.rank_size) >= (current.updated, current.has_model, current.rank_size):
+                            continue
+                    spool.write(blob)
+                    records[key] = current
+            except ValueError as exc:
+                # Folder imports pick up every JSON, including settings files with
+                # comments or other encodings. Skip a file that fails before it yields
+                # any conversation, unless it was selected on its own.
+                if recognized or path in selected:
+                    raise ValueError(f"Could not read {path}: {exc}") from exc
+                self.log(f"Skipped {path}: not a readable JSON export ({exc})")
+            except OSError as exc:
+                raise ValueError(f"Could not read {path}: {exc}") from exc
+            if not recognized:
+                sidecars += 1
+        for key, kinds in known_kinds.items():
+            if key in records:
+                records[key] = records[key]._replace(message_kinds=kinds)
+        providers = dict(Counter(provider for provider, _ in records))
+        return records, dict(providers=providers, duplicates=duplicates, skipped_files=sidecars, skipped_chats=unreadable)
+
+    def write_batch(self, records, spool, data):
+        """Stream a single read of each selected conversation into all of its outputs."""
+        ordered = sorted(records, key=lambda key: (key[0], records[key].created, key[1]))
+        providers = {key[0] for key in records}
+        month_counts = Counter((key[0], records[key].created[:7]) for key in ordered)
+        mixed = len(providers) > 1
+        pair_count = 0
+        with ExitStack() as stack:
+            single = PROVIDER_NAMES[next(iter(providers))] if len(providers) == 1 else None
+            combined = _BatchDataset(stack, data, single)
+            excerpts = stack.enter_context((data / EXCERPTS_FILE).open("w", encoding="utf-8"))
+            scoped = {}
+            if mixed:
+                for provider in sorted(providers):
+                    name = PROVIDER_NAMES[provider]
+                    scoped[provider] = _BatchDataset(stack, data / name, name)
+            groups = groupby(ordered, key=lambda key: (key[0], records[key].created[:7]))
+            for (provider, month), group in groups:
+                local = scoped.get(provider, combined)
+                outputs = (combined, local) if mixed else (combined,)
+                sequence_width = max(4, len(str(month_counts[provider, month])))
+                for sequence, key in enumerate(group, 1):
+                    stored = records[key]
+                    spool.seek(stored.offset)
+                    conv = json.loads(spool.read(stored.size))
+                    if provider == "chatgpt":
+                        self.reconcile_chatgpt_kinds(conv, stored.message_kinds)
+                    relative = self.write_conversation(data, provider, conv, sequence, mixed, sequence_width)
+                    excerpts.write(json.dumps({"path": relative, "windows": dialogue_windows(conv)},
+                                              ensure_ascii=False) + "\n")
+                    local_path = relative.partition("/")[2] if mixed else relative
+                    local.add_title(f"{local_path}\t{json.dumps(conv['title'], ensure_ascii=False)}\n")
+                    if sequence == 1:
+                        combined.begin_month(relative.rsplit("/", 1)[0])
+                        if mixed:
+                            local.begin_month(local_path.rsplit("/", 1)[0])
+                    row = json.dumps(conv, ensure_ascii=False)
+                    for output in outputs:
+                        if sequence > 1:
+                            output.pruned.write(",")
+                        output.pruned.write(row)
+                    for pair in self.iter_training_pairs(conv, 10):
+                        line = json.dumps(pair, ensure_ascii=False) + "\n"
+                        for output in outputs:
+                            output.training.write(line)
+                        pair_count += 1
+                for output in outputs:
+                    output.pruned.write("]")
+            for output in (combined, *scoped.values()):
+                output.pruned.write("\n}\n")
+
+            if mixed:
+                # Local title indexes are already sorted by exact creation time and ID.
+                # Merge their lines using the spool metadata to preserve subsecond order
+                # across providers without retaining titles or re-reading conversations.
+                for local in scoped.values():
+                    local.titles.seek(local.title_start)
+                ordered.sort(key=lambda key: (records[key].created, key))
+                for provider, _ in ordered:
+                    entry = scoped[provider].titles.readline().partition(". ")[2]
+                    combined.add_title(f"{PROVIDER_NAMES[provider]}/{entry}")
+        return str(data / "conversation_titles.txt"), pair_count
+
+    def write_provider_data(self, source_data, destination_data):
+        """Split an already-generated mixed export; fresh imports use write_batch."""
+        source_data = Path(source_data)
+        destination_data = Path(destination_data)
+        index = self.ConceptTracker.process_conversation_file(source_data / "conversation_titles.txt")
+        titles = {}
+        for item in index:
+            name, _, transcript = item["filename"].partition("/")
+            if name not in PROVIDER_NAMES.values() or not transcript:
+                raise ValueError("Splitting data requires a mixed export with provider-labelled transcript paths.")
+            titles.setdefault(name, []).append((transcript, item["title"]))
+
+        counts = Counter()
+        with ExitStack() as stack:
+            streams = {}
+            for name in titles:
+                folder = destination_data / name
+                folder.mkdir(parents=True, exist_ok=True)
+                pruned = stack.enter_context((folder / "pruned.json").open("w", encoding="utf-8"))
+                training = stack.enter_context((folder / "training_data.jsonl").open("w", encoding="utf-8"))
+                pruned.write("{")
+                streams[name] = pruned, training
+            source = stack.enter_context((source_data / "pruned.json").open(encoding="utf-8"))
+            for directory, group in groupby(iter_pruned_entries(source), key=lambda entry: entry[0]):
+                name, _, month = directory.replace("\\", "/").partition("/")
+                if name not in streams or not month:
+                    raise ValueError("The transcript index and pruned.json have different provider directories.")
+                pruned, training = streams[name]
+                if counts[name]:
+                    pruned.write(",")
+                pruned.write("\n" + json.dumps(month, ensure_ascii=False) + ":[")
+                for i, (_, conv) in enumerate(group):
+                    if (conv.get("provider") or name).casefold() != name.casefold():
+                        raise ValueError(f"Conversation provider does not match its {name} directory.")
+                    if i:
+                        pruned.write(",")
+                    pruned.write(json.dumps(conv, ensure_ascii=False))
+                    for pair in self.iter_training_pairs(conv, 10):
+                        training.write(json.dumps(pair, ensure_ascii=False) + "\n")
+                    counts[name] += 1
+                pruned.write("]")
+            for name, (pruned, _) in streams.items():
+                if counts[name] != len(titles[name]):
+                    raise ValueError(f"The {name} transcript index and pruned.json have different conversation counts.")
+                pruned.write("\n}\n")
+                self.generate_conversation_titles(destination_data / name, titles[name], provider=name)
+        return dict(counts)
+
+    @staticmethod
+    def publish_export(stage, output):
+        # A vault may already contain hand-edited notes or an older ChatInsights layout.
+        # A subsequent complete build gets its own folder beside the previous results.
+        destination = output
+        if (output / "data").exists() or (output / "Obsidian").exists():
+            number = 2
+            while True:
+                destination = output / f"ChatInsights {number}"
+                try:
+                    destination.mkdir()
+                    break
+                except FileExistsError:
+                    number += 1
+        published = []
+        try:
+            for folder in stage.iterdir():
+                target = destination / folder.name
+                folder.rename(target)
+                published.append(target)
+        except OSError:
+            for target in reversed(published):
+                target.rename(stage / target.name)
+            if destination != output:
+                destination.rmdir()
+            raise
+        return destination
+
+    def import_finished(self, result, selected_output):
+        self.config["last_result_dir"] = result["output"]
+        self.config["last_result_parent"] = selected_output
+        self.save_config()
+        counts = ", ".join(f"{PROVIDER_NAMES[p]} {n:,}" for p, n in sorted(result["providers"].items()))
+        label = "Vault built" if result["stats"] is not None else "Data exported"
+        self.result_text.configure(text=f"{label} · {counts} · {result['pairs']:,} training pairs\n{result['output']}")
+        self.log(f"{result['duplicates']:,} overlapping records merged. "
+                 f"Skipped {result['skipped_files']:,} files without chats and "
+                 f"{result['skipped_chats']:,} chats without readable content or dates.")
+        self.log(f"{label} in {result['output']}")
+        self.open_output_btn.configure(state=tk.NORMAL)
+        vault_state = tk.NORMAL if result["stats"] is not None else tk.DISABLED
+        self.import_vault_btn.configure(state=vault_state)
+        self.open_obsidian_btn.configure(state=vault_state)
+        if result["stats"] is not None:
+            self.show_stats(result["stats"])
+        self.status_var.set(label)
+
+    def parse_concept_regex(self, content):
+        return compile_concepts(content, self.log)
+    
+    def result_directory(self):
+        # Browse and Save Settings store the folder as typed or picked, for example
+        # with forward slashes on Windows. Compare resolved paths, not strings.
+        output = Path(self.config["output_dir"]).expanduser().resolve()
+        parent = self.config.get("last_result_parent")
+        if parent and self.config.get("last_result_dir") and Path(parent).expanduser().resolve() == output:
+            return Path(self.config["last_result_dir"])
+        return output
+
+    def analyze_vault(self, titles_file, vault, concepts):
+        self.log("Building concept notes and conversation links…")
+        tracker = self.ConceptTracker(concepts)
+        entries = tracker.process_conversation_file(titles_file)
+        data = Path(titles_file).parent
+        if tracker.match_excerpts(entries, data / EXCERPTS_FILE):
+            self.log(f"Matched concepts in titles and across {WINDOW_COUNT} windows of each conversation.")
+        else:
+            self.log("This build has no conversation excerpts, so concepts match titles only. "
+                     "Rebuild the vault to match conversation text too.")
+        self.copy_conversations_to_obsidian(data, vault, entries)
+        summary_count = self.write_claude_summaries(data, vault, entries)
+        if summary_count:
+            self.log(f"Added {summary_count:,} Claude summary notes.")
+        return tracker.process(titles_file, vault, entries)
+
+    def write_claude_summaries(self, data_dir, vault, entries):
+        """Link Claude's exported summaries to the exact indexed transcripts."""
+        # Pruned records and title indexes share creation-time and ID order within
+        # a provider. A queue distinguishes even equal titles created in the same second.
+        transcripts = {}
+        for entry in entries:
+            if entry["provider"] == "Claude":
+                path = Path(entry["filename"]).as_posix().removeprefix("Claude/")
+                key = (Path(path).parent.as_posix(), entry["title"], entry["iso_date"] + "T" + entry["time"])
+                transcripts.setdefault(key, deque()).append(entry)
+        if not transcripts:
+            return 0
+
+        source = Path(data_dir) / "Claude" / "pruned.json"
+        if not source.is_file():
+            source = Path(data_dir) / "pruned.json"
+        if not source.is_file():
+            return 0
+        summary_root = Path(vault) / "Providers" / "Claude" / "summaries"
+        added = 0
+        with source.open(encoding="utf-8") as stream:
+            for folder, conversation in iter_pruned_entries(stream):
+                folder = folder.replace("\\", "/")
+                provider = conversation.get("provider") or folder.partition("/")[0]
+                if provider.casefold() != "claude":
+                    continue
+                timestamp = conversation.get("create_time") or conversation.get("update_time")
+                key = (folder.removeprefix("Claude/"), conversation["title"], timestamp[:19].replace(" ", "T"))
+                matches = transcripts.get(key)
+                if not matches:
+                    raise ValueError("A Claude record in pruned.json has no matching transcript in the title index.")
+                entry = matches.popleft()
+                summary = conversation.get("summary")
+                if not isinstance(summary, str) or not summary.strip():
+                    continue
+                relative = Path(entry["filename"].removeprefix("Claude/")).with_suffix(".md")
+                target = summary_root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    note = target.open("x", encoding="utf-8", newline="\n")
+                except FileExistsError:
+                    continue
+                try:
+                    with note:
+                        note.write(f"---\nprovider: Claude\nconversation_date: {entry['iso_date']}\n"
+                                   f"tags: [chatinsights/summary]\n---\n\n# {entry['title']}\n\n"
+                                   f"[[{entry['clean_filename']}|Open conversation]]\n\n{summary}")
+                except OSError:
+                    target.unlink()
+                    raise
+                added += 1
+        return added
+
+    def run_concept_tracker(self):
+        output = self.result_directory()
+        titles_file = output / "data" / "conversation_titles.txt"
+        if not titles_file.is_file():
+            messagebox.showerror("ChatInsights", "Process an export first to create the conversation title index.")
+            return
+        concepts = self.parse_concept_regex(self.concepts_text.get("1.0", tk.END))
+        self.run_job(
+            "Building concept notes…",
+            lambda: self.analyze_vault(titles_file, output / "Obsidian" / "Concepts", concepts or None),
+            self.tracker_finished,
+        )
+
+    def tracker_finished(self, stats):
+        self.show_stats(stats)
+        self.open_obsidian_btn.configure(state=tk.NORMAL)
+        self.import_vault_btn.configure(state=tk.NORMAL)
+        self.status_var.set("Vault built")
+
+    def show_stats(self, stats):
+        lines = [f"Processed {stats['conversations']:,} conversations",
+                 f"Conversations without a concept match: {stats['orphaned']:,}", "", "Concept mentions:"]
+        for concept, count in sorted(stats['concepts'].items(), key=lambda item: -item[1]):
+            if count:
+                lines.append(f"- {concept}: {count:,}")
+        lines.extend(["", "Additional terms found:"])
+        for term, count in sorted(stats['additional_terms'].items(), key=lambda item: -item[1])[:15]:
+            lines.append(f"- {term}: {count:,}")
+        self.stats_text.delete("1.0", tk.END)
+        self.stats_text.insert(tk.END, "\n".join(lines))
+
+    def copy_conversations_to_obsidian(self, data_dir, obsidian_dir, entries=None):
+        """Add missing transcripts with Dataview dates, preserving edits to existing notes."""
+        self.log("Copying conversation logs to Obsidian vault...")
+        data_dir = Path(data_dir)
+        if entries is None:
+            entries = self.ConceptTracker.process_conversation_file(data_dir / "conversation_titles.txt")
+        added = 0
+        for entry in entries:
+            relative = Path(entry["filename"])
+            target = Path(obsidian_dir) / "Conversations" / relative.with_suffix(".md")
+            if target.exists():
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with (data_dir / relative).open("rb") as source, target.open("xb") as note:
+                header = f"---\nconversation_date: {entry['iso_date']}\n"
+                if entry["provider"]:
+                    header += f"provider: {entry['provider']}\n"
+                try:
+                    note.write((header + "---\n\n").encode("utf-8"))
+                    shutil.copyfileobj(source, note)
+                except OSError:
+                    note.close()
+                    target.unlink()
+                    raise
+            added += 1
+        self.log(f"Added {added:,} Markdown transcripts to the vault.")
+        return added
 
     def generate_training_data(self):
-        """Generate training data from processed conversations"""
-        data_dir = os.path.join(self.config["output_dir"], "data")
-        pruned_file = os.path.join(data_dir, "pruned.json")
-        
-        if not os.path.exists(pruned_file):
-            messagebox.showerror("Error", "Processed conversation data not found. Please process the AI export first.")
+        output = self.result_directory()
+        selection = self.training_provider_var.get()
+        provider = None if selection == "All providers" else selection
+        data = output / "data"
+        if not (data / "pruned.json").is_file() and not (provider and (data / provider / "pruned.json").is_file()):
+            messagebox.showerror("ChatInsights", "Process an export first to create the training source.")
             return
-        
-        # Run in a separate thread
-        self.generate_btn.config(state=tk.DISABLED)
-        
-        training_thread = threading.Thread(target=self._training_data_thread, args=(pruned_file,))
-        training_thread.daemon = True
-        training_thread.start()
-    
-    def _training_data_thread(self, pruned_file):
-        """Background thread for generating training data"""
+        kind = self.format_var.get()
         try:
-            self.update_status("Generating training data...")
-            self.log("Starting training data generation...")
-            
-            # Load pruned data
-            with open(pruned_file, 'r', encoding='utf-8') as f:
-                pruned_data = json.load(f)
-            
-            # Generate training data with options from UI
-            min_length = self.min_length_var.get()
-            format_type = self.format_var.get()
-            
-            output_file = os.path.join(self.config["output_dir"], f"training_data.{format_type}")
-            training_pairs = self.create_training_pairs(pruned_data, output_file, min_length)
-            
-            # Show preview
+            minimum = self.min_length_var.get()
+        except tk.TclError:
+            messagebox.showerror("ChatInsights", "Enter a whole number for the minimum instruction length.")
+            return
+
+        def finished(result):
+            count, preview, target = result
+            lines = [f"{selection} · {count:,} training pairs in {target}"]
+            for pair in preview:
+                lines.extend(["", f"Instruction: {pair['instruction'][:100]}", f"Response: {pair['response'][:100]}"])
             self.preview_text.delete("1.0", tk.END)
-            
-            if training_pairs:
-                self.preview_text.insert(tk.END, f"Generated {len(training_pairs)} training pairs\n\n")
-                self.preview_text.insert(tk.END, "Sample training pairs:\n\n")
-                
-                for i, pair in enumerate(training_pairs[:5]):
-                    self.preview_text.insert(tk.END, f"--- Pair {i+1} ---\n")
-                    self.preview_text.insert(tk.END, f"Instruction: {pair['instruction'][:100]}...\n")
-                    self.preview_text.insert(tk.END, f"Response: {pair['response'][:100]}...\n\n")
-            else:
-                self.preview_text.insert(tk.END, "No training pairs were generated. Check your conversations data.")
-            
-            self.log(f"Training data generation complete! Created {len(training_pairs)} pairs.")
-            self.generate_btn.config(state=tk.NORMAL)
-            self.update_status("Training data generation complete")
-            
-        except Exception as e:
-            self.log(f"Error generating training data: {str(e)}")
-            messagebox.showerror("Error", f"An error occurred while generating training data: {str(e)}")
-            self.generate_btn.config(state=tk.NORMAL)
-            self.update_status("Training data generation failed")
-    
+            self.preview_text.insert(tk.END, "\n".join(lines))
+            self.status_var.set("Training data generated")
+
+        self.run_job("Generating training data…",
+                     lambda: self.export_training_data(output, kind, minimum, provider), finished)
+
+    def export_training_data(self, output, kind, minimum, provider=None):
+        import csv
+        if provider is not None and provider not in PROVIDER_NAMES.values():
+            raise ValueError("Choose an available provider.")
+        if kind not in ("jsonl", "csv"):
+            raise ValueError("Choose JSONL or CSV.")
+        output = Path(output)
+        data = output / "data"
+        source_path = data / "pruned.json"
+        scoped = provider is not None and (data / provider / "pruned.json").is_file()
+        if scoped:
+            source_path = data / provider / "pruned.json"
+        basename = f"training_data_{provider}" if provider else "training_data"
+        target = output / f"{basename}.{kind}"
+        count = 0
+        preview = []
+        found = False
+        with tempfile.TemporaryDirectory(dir=output, prefix=".chatinsights-") as staging:
+            draft = Path(staging) / target.name
+            with source_path.open(encoding="utf-8") as source, draft.open("w", encoding="utf-8", newline="") as out:
+                writer = csv.DictWriter(out, fieldnames=("instruction", "response")) if kind == "csv" else None
+                if writer:
+                    writer.writeheader()
+                for directory, conv in iter_pruned_entries(source):
+                    directory_provider = directory.replace("\\", "/").split("/")[0]
+                    if not conv.get("provider"):
+                        if scoped:
+                            conv["provider"] = provider
+                        elif directory_provider in PROVIDER_NAMES.values():
+                            conv["provider"] = directory_provider
+                    if provider:
+                        # Older mixed aggregates also identify the provider in the directory.
+                        name = conv.get("provider") or ""
+                        if name.casefold() != provider.casefold():
+                            if scoped:
+                                raise ValueError(f"Found another provider in the {provider} dataset.")
+                            continue
+                    found = True
+                    for pair in self.iter_training_pairs(conv, minimum):
+                        if writer:
+                            writer.writerow(pair)
+                        else:
+                            out.write(json.dumps(pair, ensure_ascii=False) + "\n")
+                        if len(preview) < 5:
+                            preview.append(pair)
+                        count += 1
+            if provider and not found:
+                raise ValueError(f"No conversations labelled {provider} were found. "
+                                 "Choose All providers to include records from older exports without provider labels.")
+            draft.replace(target)
+        return count, preview, target
+
     def open_output(self):
         """Open the output directory"""
-        output_dir = self.config["output_dir"]
+        output_dir = self.result_directory()
         if os.path.exists(output_dir):
             self.open_folder(output_dir)
         else:
@@ -898,7 +1580,7 @@ v3 Improvements by GitHub Copilot (Claude Opus 4.5)
     
     def open_obsidian(self):
         """Open the Obsidian vault directory"""
-        obsidian_dir = os.path.join(self.config["output_dir"], "Obsidian", "Concepts")
+        obsidian_dir = self.result_directory() / "Obsidian" / "Concepts"
         if os.path.exists(obsidian_dir):
             self.open_folder(obsidian_dir)
         else:
@@ -908,10 +1590,8 @@ v3 Improvements by GitHub Copilot (Claude Opus 4.5)
         """Open a folder in the default file explorer"""
         if sys.platform == 'win32':
             os.startfile(path)
-        elif sys.platform == 'darwin':  # macOS
-            os.system(f'open "{path}"')
-        else:  # Linux
-            os.system(f'xdg-open "{path}"')
+        else:
+            subprocess.Popen(["open" if sys.platform == "darwin" else "xdg-open", path])
     
     def apply_theme(self):
         """Apply the selected theme"""
@@ -937,7 +1617,7 @@ v3 Improvements by GitHub Copilot (Claude Opus 4.5)
                 "assistant_name": "Assistant",
                 "user_name": "User",
                 "system_name": "System",
-                "output_dir": os.path.join(os.path.expanduser("~"), "ChatInsights"),
+                "output_dir": OUTPUT_DIR,
                 "last_import_file": "",
                 "themes": {
                     "dark": {"bg": "#2e2e2e", "fg": "#ffffff", "button": "#3d3d3d", "highlight": "#4a86e8"},
@@ -957,33 +1637,115 @@ v3 Improvements by GitHub Copilot (Claude Opus 4.5)
             messagebox.showinfo("Settings Reset", "Settings have been reset to defaults")
     
     # ChatGPT processing functions
-    def get_chatgpt_messages(self, conversation):
-        """Get messages from a ChatGPT conversation"""
-        messages = []
+    @staticmethod
+    def chatgpt_block_kind(message):
+        """Classify by native source fields; public replies can themselves contain code or JSON."""
+        author = message.get("author")
+        role = author.get("role", "") if isinstance(author, dict) else ""
+        metadata = message.get("metadata")
+        metadata = metadata if isinstance(metadata, dict) else {}
+        content = message.get("content")
+        content_type = content.get("content_type") if isinstance(content, dict) else None
+        if role in NON_DIALOGUE_ROLES:
+            return NON_DIALOGUE_ROLES[role]
+        if role == "assistant":
+            recipient = message.get("recipient") or metadata.get("recipient")
+            if recipient and recipient != "all":
+                return "tool_use"
+            if message.get("channel") == "analysis" or content_type in ("thoughts", "reasoning_recap"):
+                return "thinking"
+            if content_type == "code":
+                return "tool_use"
+        if metadata.get("is_visually_hidden_from_conversation"):
+            return "context"
+        return "text" if role in ("user", "assistant") else "context"
+
+    def chatgpt_message_kinds(self, conversation):
+        kinds = {}
+        for node_id, node in (conversation.get("mapping") or {}).items():
+            msg = node.get("message") if isinstance(node, dict) else None
+            if not isinstance(msg, dict):
+                continue
+            author = msg.get("author")
+            if not isinstance(author, dict) or author.get("role") not in ("assistant", "user"):
+                continue
+            kind = self.chatgpt_block_kind(msg)
+            if kind != "text":
+                kinds[str(msg.get("id") or node_id)] = kind
+        return kinds
+
+    @staticmethod
+    def reconcile_chatgpt_kinds(conversation, kinds):
+        prompts = conversation.pop("_source_prompts", ())
+        if not kinds:
+            return
+        # The winning snapshot may have treated a hidden user/context message
+        # as a new prompt. Reattach its following blocks to the real prompt,
+        # respecting genuine upload-only prompts that had no transcript text.
+        replacements = {}
+        prior = None
+        for prompt in prompts:
+            if prompt in kinds:
+                replacements[prompt] = prior
+            else:
+                prior = prompt
+        for message in conversation["messages"]:
+            if message["message_id"] in kinds:
+                message["kind"] = kinds[message["message_id"]]
+            if message["prompt_id"] in replacements:
+                message["prompt_id"] = replacements[message["prompt_id"]]
+
+    def get_chatgpt_messages(self, conversation, prompt_order=None):
+        """Read the selected branch in order, retaining role and prompt boundaries."""
+        mapping = conversation.get("mapping") or {}
         current_node = conversation.get("current_node")
-        mapping = conversation.get("mapping", {})
-        
-        while current_node:
-            node = mapping.get(current_node, {})
-            message = node.get("message") if node else None
-            content = message.get("content") if message else None
-            author = message.get("author", {}).get("role", "") if message else ""
-            
-            if content and content.get("content_type") == "text":
-                parts = content.get("parts", [])
-                if parts and isinstance(parts[0], str) and parts[0].strip():
-                    if author != "system" or (message.get("metadata", {}) if message else {}).get("is_user_system_message"):
-                        if author == "assistant":
-                            author = self.config["assistant_name"]
-                        elif author == "system":
-                            author = self.config["system_name"]
-                        elif author == "user":
-                            author = self.config["user_name"]
-                        messages.append({"author": author, "text": parts[0]})
-            
-            current_node = mapping.get(current_node, {}).get("parent")
-        
-        return messages[::-1]
+        branch, visited = [], set()
+        while current_node in mapping and current_node not in visited:
+            visited.add(current_node)
+            node = mapping[current_node]
+            if not isinstance(node, dict):
+                break
+            message = node.get("message")
+            if isinstance(message, dict):
+                branch.append((str(message.get("id") or current_node), message))
+            current_node = node.get("parent")
+
+        messages = []
+        prompt_id = None
+        for message_id, message in reversed(branch):
+            content = message.get("content") or {}
+            if not isinstance(content, dict):
+                continue
+            source_author = message.get("author")
+            author = source_author.get("role", "") if isinstance(source_author, dict) else ""
+            metadata = message.get("metadata")
+            if author == "system" and not (isinstance(metadata, dict) and metadata.get("is_user_system_message")):
+                continue
+            content_type = content.get("content_type")
+            has_text_parts = content_type in ("text", "multimodal_text")
+            if not has_text_parts and not (author == "user" and content_type in ("file", "attachment", "file_attachment")):
+                continue
+            kind = self.chatgpt_block_kind(message)
+            if author == "user" and kind == "text":
+                # An image-only upload also starts a new prompt, even if no text is exportable.
+                prompt_id = message_id
+                if prompt_order is not None:
+                    prompt_order.append(prompt_id)
+            if not has_text_parts:
+                continue
+            parts = []
+            for part in content.get("parts") or []:
+                if isinstance(part, dict) and part.get("content_type") == "audio_transcription":
+                    part = part.get("text")
+                if isinstance(part, str) and part.strip():
+                    parts.append(part)
+            text = "\n".join(parts)
+            if text:
+                name = self.config.get(author + "_name", author)
+                messages.append({"author": name, "text": text, "role": author, "kind": kind,
+                                 "message_id": message_id, "prompt_id": prompt_id})
+
+        return messages
     
     def get_chatgpt_model_slug(self, conversation):
         """Extract model_slug from ChatGPT conversation metadata"""
@@ -1003,542 +1765,304 @@ v3 Improvements by GitHub Copilot (Claude Opus 4.5)
                 if model_slug:
                     return model_slug
         
-        return "ChatGPT"  # Default fallback
+        return conversation.get("default_model_slug") or "ChatGPT"
     
-    def process_chatgpt_conversations(self, conversations_data, data_dir):
-        """Process ChatGPT conversations with model headers"""
-        created_directories_info = []
-        pruned_data = {}
-        
-        for conversation in conversations_data:
-            updated = conversation.get('update_time')
-            if not updated:
-                continue
-            
-            updated_date = datetime.fromtimestamp(updated)
-            directory_name = updated_date.strftime('%B_%Y')
-            directory_path = os.path.join(data_dir, directory_name)
-            
-            os.makedirs(directory_path, exist_ok=True)
-            
-            title = conversation.get('title', 'Untitled')
-            
-            # NEW: Extract model_slug from conversation
-            model_slug = self.get_chatgpt_model_slug(conversation)
-            
-            # keep the Cyrillic alphabet
-            sanitized_title = re.sub(r"[^\w\s\-]", "_", title, flags=re.UNICODE)
-            sanitized_title = re.sub(r"[\s\-]+", "_", sanitized_title)
-            sanitized_title = sanitized_title[:120].strip("_")
-            if not sanitized_title:
-                sanitized_title = "untitled"
-                
-            file_name = os.path.join(directory_path, f"{sanitized_title}_{updated_date.strftime('%d_%m_%Y_%H_%M_%S')}.txt")
-            
-            messages = self.get_chatgpt_messages(conversation)
-            
-            with open(file_name, 'w', encoding="utf-8") as file:
-                # NEW: Write model header at the top
-                file.write(f"# Model: {model_slug}\n")
-                file.write(f"# Title: {title}\n")
-                file.write(f"# Date: {updated_date.strftime('%Y-%m-%d %H:%M:%S')}\n")
-                file.write(f"\n{'='*60}\n\n")
-                
-                for message in messages:
-                    file.write(f"{message['author']}\n")
-                    file.write(f"{message['text']}\n\n")
-            
-            if directory_name not in pruned_data:
-                pruned_data[directory_name] = []
-            
-            pruned_data[directory_name].append({
-                "title": title,
-                "create_time": datetime.fromtimestamp(conversation.get('create_time')).strftime('%Y-%m-%d %H:%M:%S'),
-                "update_time": updated_date.strftime('%Y-%m-%d %H:%M:%S'),
-                "model": model_slug,
-                "messages": messages
-            })
-            
-            created_directories_info.append({
-                "directory": directory_path,
-                "file": file_name
-            })
-        
-        pruned_json_path = os.path.join(data_dir, "pruned.json")
-        with open(pruned_json_path, 'w', encoding='utf-8') as json_file:
-            json.dump(pruned_data, json_file, ensure_ascii=False, indent=4)
-        
-        return created_directories_info, pruned_data
-    
-    def get_claude_messages(self, conversation):
-        """Get messages from a Claude conversation, including thinking blocks"""
+    def write_conversation(self, data_dir, provider, conv, month_sequence, multi_provider, sequence_width=4):
+        """Write one transcript and return its path relative to data/ using vault separators."""
+        provider_name = PROVIDER_NAMES[provider]
+        timestamp = datetime.fromisoformat(conv["create_time"] or conv["update_time"])
+        calendar_dir = timestamp.strftime("%Y/%m-%B")
+        month_dir = f"{provider_name}/{calendar_dir}" if multi_provider else calendar_dir
+        stamp = timestamp.strftime("%Y-%m-%d_%H-%M-%S")
+        prefix = f"{stamp}_{timestamp.month:02d}.{month_sequence:0{sequence_width}d}"
+
+        title = conv["title"]
+        # Keep Unicode letters while reserving room for the prefix on byte-limited filesystems.
+        safe_title = re.sub(r"[^\w]+", "_", title).strip("_")[:120]
+        safe_title = safe_title.encode("utf-8")[:210].decode("utf-8", errors="ignore").rstrip("_")
+        if sys.platform == "win32":
+            # Without long-path support, Windows rejects paths of 260 characters or more.
+            # Fit the title to the deepest note later created from this filename.
+            stage = os.path.dirname(os.path.abspath(data_dir))
+            folders = [("data", month_dir), ("Obsidian", "Concepts", "Conversations", month_dir)]
+            if provider == "claude":
+                folders.append(("Obsidian", "Concepts", "Providers", "Claude", "summaries", calendar_dir))
+            deepest = max(_utf16_length(os.path.join(stage, *folder)) for folder in folders)
+            room = WINDOWS_MAX_PATH - deepest - len(os.sep) - _utf16_length(f"{prefix}_.txt")
+            if room < len("Untitled"):
+                raise ValueError(f"The output directory path is too long for Windows: {stage}\n"
+                                 "Choose an output folder with a shorter path.")
+            safe_title = _truncate_utf16(safe_title, room).rstrip("_")
+        os.makedirs(os.path.join(data_dir, month_dir), exist_ok=True)
+        name = f"{prefix}_{safe_title or 'Untitled'}.txt"
+        relative_path = f"{month_dir}/{name}"
+        with open(os.path.join(data_dir, relative_path), "w", encoding="utf-8") as transcript:
+            transcript.write(f"# Model: {conv['model']}\n# Title: {title}\n")
+            transcript.write(f"# Date: {timestamp:%Y-%m-%d %H:%M:%S} UTC\n")
+            if conv.get("summary"):
+                transcript.write(f"\n## Conversation Summary\n{conv['summary']}\n")
+            transcript.write(f"\n{'=' * 60}\n\n")
+            for message in conv["messages"]:
+                transcript.write(f"{message['author']}\n{message['text']}\n\n")
+        return relative_path
+
+    def get_claude_messages(self, conversation, turns=None):
+        """Extract transcript blocks and retain the source reply tree for pair generation."""
+        history = next(
+            (conversation[key] for key in ("chat_messages", "messages", "message_history", "history", "chat")
+             if isinstance(conversation.get(key), (list, dict))),
+            [],
+        )
+        if isinstance(history, dict):
+            history = [history[key] for key in sorted(history)]
+
         messages = []
-        
-        # Debug: Check what fields are available
-        if 'chat_messages' in conversation:
-            chat_messages = conversation['chat_messages']
-            
-            # If it's a list, process each message
-            if isinstance(chat_messages, list):
-                for i, msg in enumerate(chat_messages):
-                    # Debug: log the structure of the first message
-                    if i == 0 and isinstance(msg, dict):
-                        self.log(f"Debug - First message keys: {list(msg.keys())}")
-                    
-                    # Handle different possible message structures
-                    sender = None
-                    
-                    # Check if message has direct text/content
-                    if isinstance(msg, dict):
-                        sender = msg.get('sender', '') or msg.get('role', '') or msg.get('author', '')
-                        
-                        # NEW: Check for 'content' array with typed content blocks (thinking, text, etc.)
-                        content_array = msg.get('content', [])
-                        if isinstance(content_array, list) and content_array:
-                            # Process each content block in the array
-                            for content_block in content_array:
-                                if isinstance(content_block, dict):
-                                    block_type = content_block.get('type', 'text')
-                                    
-                                    # Handle thinking blocks
-                                    if block_type == 'thinking':
-                                        thinking_text = content_block.get('thinking', '')
-                                        if thinking_text and thinking_text.strip():
-                                            # Map sender types to our naming convention with (Thinking) suffix
-                                            if sender.lower() in ['assistant', 'claude']:
-                                                author = f"{self.config['assistant_name']} (Thinking)"
-                                            else:
-                                                author = f"{sender} (Thinking)"
-                                            messages.append({"author": author, "text": str(thinking_text)})
-                                    
-                                    # Handle regular text blocks
-                                    elif block_type == 'text':
-                                        text_content = content_block.get('text', '')
-                                        if text_content and text_content.strip():
-                                            # Map sender types to our naming convention
-                                            if sender.lower() in ['human', 'user']:
-                                                author = self.config["user_name"]
-                                            elif sender.lower() in ['assistant', 'claude']:
-                                                author = self.config["assistant_name"]
-                                            else:
-                                                author = sender
-                                            messages.append({"author": author, "text": str(text_content)})
-                                    
-                                    # Handle tool_use blocks (log but typically skip content)
-                                    elif block_type == 'tool_use':
-                                        tool_name = content_block.get('name', 'unknown_tool')
-                                        tool_input = content_block.get('input', {})
-                                        # Optionally log tool usage
-                                        if sender.lower() in ['assistant', 'claude']:
-                                            author = f"{self.config['assistant_name']} (Tool Use)"
-                                        else:
-                                            author = f"{sender} (Tool Use)"
-                                        tool_text = f"[Using tool: {tool_name}]"
-                                        messages.append({"author": author, "text": tool_text})
-                                    
-                                    # Handle tool_result blocks
-                                    elif block_type == 'tool_result':
-                                        # Tool results are typically system-level, skip or minimal log
-                                        pass
-                            
-                            # If we processed content array, continue to next message
-                            if content_array:
-                                continue
-                        
-                        # Fallback: Try direct text field
-                        content = msg.get('text', '') or msg.get('message', '')
-                        
-                        # Handle string content field
-                        if not content and isinstance(content_array, str):
-                            content = content_array
-                        
-                        if content and sender:
-                            # Map sender types to our naming convention
-                            if sender.lower() in ['human', 'user']:
-                                author = self.config["user_name"]
-                            elif sender.lower() in ['assistant', 'claude']:
-                                author = self.config["assistant_name"]
-                            else:
-                                author = sender
-                            
-                            messages.append({"author": author, "text": str(content)})
-                    
-                    elif isinstance(msg, str):
-                        # Sometimes messages might be strings directly
-                        content = msg
-                        sender = 'unknown'
-                        messages.append({"author": sender, "text": str(content)})
-                    
-            elif isinstance(chat_messages, dict):
-                # Sometimes chat_messages might be a dict with indexed keys
-                self.log(f"Debug - chat_messages is a dict with keys: {list(chat_messages.keys())}")
-                # Try to process as indexed dict
-                for key in sorted(chat_messages.keys()):
-                    msg = chat_messages[key]
-                    if isinstance(msg, dict):
-                        content = msg.get('text', '') or msg.get('content', '') or msg.get('message', '')
-                        sender = msg.get('sender', '') or msg.get('role', '') or msg.get('author', '')
-                        
-                        if content and sender:
-                            if sender.lower() in ['human', 'user']:
-                                author = self.config["user_name"]
-                            elif sender.lower() in ['assistant', 'claude']:
-                                author = self.config["assistant_name"]
-                            else:
-                                author = sender
-                            
-                            messages.append({"author": author, "text": str(content)})
+        previous_id = None
+        for index, message in enumerate(history):
+            if isinstance(message, str):
+                message = {"sender": "unknown", "text": message}
+            if not isinstance(message, dict):
+                continue
+            sender = message.get("sender") or message.get("role") or message.get("author")
+            if isinstance(sender, dict):
+                sender = sender.get("role") or sender.get("name")
+            sender = sender if isinstance(sender, str) and sender else "unknown"
+            if sender.lower() in ("human", "user"):
+                role = "user"
+                author = self.config["user_name"]
+            elif sender.lower() in ("assistant", "claude"):
+                role = "assistant"
+                author = self.config["assistant_name"]
+            else:
+                role = NON_DIALOGUE_ROLES.get(sender.lower(), "context")
+                author = sender
+
+            start = len(messages)
+            content = message.get("content")
+            if isinstance(content, list) and content:
+                # Claude can wrap tool results in a user-role envelope.
+                # A real upload (even without text) starts a new user turn.
+                if (role == "user" and not message.get("attachments") and not message.get("files")
+                        and all(isinstance(b, dict) and b.get("type") == "tool_result" for b in content)):
+                    role = "tool"
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    kind = block.get("type", "text")
+                    block_author = author
+                    if kind == "thinking":
+                        text = block.get("thinking")
+                        block_author += " (Thinking)"
+                    elif kind == "text":
+                        text = block.get("text")
+                    elif kind == "tool_use":
+                        text = f"[Using tool: {block.get('name') or 'unknown_tool'}]"
+                        block_author += " (Tool Use)"
+                    else:
+                        continue
+                    if isinstance(text, str) and text.strip():
+                        part = {"author": block_author, "text": text}
+                        if kind != "text":
+                            part["kind"] = kind
+                        elif role not in ("user", "assistant"):
+                            part["kind"] = role
+                        messages.append(part)
+            else:
+                text = message.get("text") or message.get("message") or content
+                if isinstance(text, str) and text.strip():
+                    part = {"author": author, "text": text}
+                    if role not in ("user", "assistant"):
+                        part["kind"] = role
+                    messages.append(part)
+            for attachment in message.get("attachments") or []:
+                if not isinstance(attachment, dict):
+                    continue
+                extracted = attachment.get("extracted_content")
+                if isinstance(extracted, str) and extracted.strip():
+                    filename = attachment.get("file_name")
+                    label = f"[Attachment: {filename}]" if filename else "[Attachment]"
+                    messages.append({
+                        "author": f"{author} (Attachment)",
+                        "text": f"{label}\n{extracted}",
+                        "kind": "attachment",
+                    })
+            if turns is not None:
+                turn_id = str(message.get("uuid") or message.get("id") or f"turn-{index}")
+                parent = message.get("parent_message_uuid", message.get("parent_id", previous_id))
+                # A turn with no visible blocks can still connect a tool call to its answer.
+                turns.append({"id": turn_id, "parent_id": None if parent is None else str(parent),
+                              "role": role, "message_start": start, "message_end": len(messages)})
+                previous_id = turn_id
+        return messages
+    
+    def get_deepseek_messages(self, conversation, turns=None):
+        """Read fragments in transcript order and retain the source reply tree."""
+        messages = conversation.get("messages")
+        if isinstance(messages, list):
+            native = [(str(m.get("id", f"turn-{i}")), m, "parent_id" in m, m.get("parent_id"))
+                      for i, m in enumerate(messages) if isinstance(m, dict)]
         else:
-            # Log available fields if chat_messages not found
-            self.log(f"Debug - No 'chat_messages' found. Available keys: {list(conversation.keys())}")
-            
-            # Try alternative field names
-            for field in ['messages', 'message_history', 'history', 'chat']:
-                if field in conversation:
-                    self.log(f"Debug - Found '{field}' field, attempting to parse...")
-                    # Recursively call with modified conversation object
-                    mod_conv = {'chat_messages': conversation[field]}
-                    return self.get_claude_messages(mod_conv)
-        
-        if not messages and 'chat_messages' in conversation:
-            self.log(f"Debug - chat_messages found but no messages extracted. Type: {type(conversation['chat_messages'])}")
-        
-        return messages
-    
-    def process_claude_conversations(self, conversations_data, data_dir):
-        """Process Claude conversations with thinking blocks and summaries"""
-        created_directories_info = []
-        pruned_data = {}
-        
-        # Handle if conversations_data is wrapped or is directly a list
-        if isinstance(conversations_data, dict) and 'conversations' in conversations_data:
-            conversations_data = conversations_data['conversations']
-        
-        self.log(f"Debug - Processing {len(conversations_data)} Claude conversations")
-        
-        for idx, conversation in enumerate(conversations_data):
-            # Debug first conversation structure
-            if idx == 0:
-                self.log(f"Debug - First conversation keys: {list(conversation.keys())}")
-            
-            # Claude uses ISO timestamp format
-            created_at = conversation.get('created_at', '')
-            updated_at = conversation.get('updated_at', created_at)
-            
-            if not updated_at:
-                continue
-            
-            # Parse ISO format timestamp
-            try:
-                updated_date = datetime.fromisoformat(updated_at.replace('Z', '+00:00'))
-            except:
-                # Fallback for other timestamp formats
-                continue
-            
-            directory_name = updated_date.strftime('%B_%Y')
-            directory_path = os.path.join(data_dir, directory_name)
-            
-            os.makedirs(directory_path, exist_ok=True)
-            
-            # Get title from conversation - Claude uses 'name' field
-            title = conversation.get('name', '')
-            if not title or title == '':
-                # Try to extract title from first message
-                messages = self.get_claude_messages(conversation)
-                if messages and len(messages) > 0:
-                    title = messages[0]['text'][:50] + "..." if len(messages[0]['text']) > 50 else messages[0]['text']
+            native = [(str(node_id), node["message"], "parent" in node, node.get("parent"))
+                      for node_id, node in (conversation.get("mapping") or {}).items()
+                      if isinstance(node, dict) and isinstance(node.get("message"), dict)]
+        # Keep the export's order. Per-session exports stamp a prompt and its reply
+        # within milliseconds, often with the reply slightly earlier, so sorting by
+        # inserted_at would place each reply before the prompt it answers.
+        result = []
+        previous_id = None
+        for turn_id, message, has_parent, parent in native:
+            fragments = [f for f in message.get("fragments") or [] if isinstance(f, dict)]
+            role = (message.get("role") or "").lower()
+            if not role:
+                types = {f.get("type") for f in fragments}
+                if "REQUEST" in types:
+                    role = "user"
+                elif types.intersection(("RESPONSE", "TEMPLATE_RESPONSE", "THINK")):
+                    role = "assistant"
+                elif message.get("files") or types.intersection(("FILE", "ATTACHMENT")):
+                    role = "user"
+                elif fragments:
+                    role = "assistant"
                 else:
-                    title = 'Untitled'
-            
-            # NEW: Extract conversation summary if available
-            conversation_summary = conversation.get('summary', '')
-            
-            # NEW: Try to detect model from messages or metadata
-            model_slug = "Claude"  # Default
-            # Claude doesn't typically include model slug in the same way as ChatGPT
-            # But we can check for model indicators in the data
-            if 'model' in conversation:
-                model_slug = conversation.get('model', 'Claude')
-            
-            # keep the Cyrillic alphabet
-            sanitized_title = re.sub(r"[^\w\s\-]", "_", title, flags=re.UNICODE)
-            sanitized_title = re.sub(r"[\s\-]+", "_", sanitized_title)
-            sanitized_title = sanitized_title[:120].strip("_")
-            if not sanitized_title:
-                sanitized_title = "untitled"
-
-            file_name = os.path.join(directory_path, f"{sanitized_title}_{updated_date.strftime('%d_%m_%Y_%H_%M_%S')}.txt")
-            
-            messages = self.get_claude_messages(conversation)
-            
-            # Only write file if there are messages
-            if messages:
-                with open(file_name, 'w', encoding="utf-8") as file:
-                    # NEW: Write model header at the top
-                    file.write(f"# Model: {model_slug}\n")
-                    file.write(f"# Title: {title}\n")
-                    file.write(f"# Date: {updated_date.strftime('%Y-%m-%d %H:%M:%S')}\n")
-                    
-                    # NEW: Write conversation summary if available
-                    if conversation_summary and conversation_summary.strip():
-                        file.write(f"\n## Conversation Summary\n")
-                        file.write(f"{conversation_summary}\n")
-                    
-                    file.write(f"\n{'='*60}\n\n")
-                    
-                    for message in messages:
-                        file.write(f"{message['author']}\n")
-                        file.write(f"{message['text']}\n\n")
-                
-                if directory_name not in pruned_data:
-                    pruned_data[directory_name] = []
-                
-                pruned_data[directory_name].append({
-                    "title": title,
-                    "create_time": created_at,
-                    "update_time": updated_at,
-                    "model": model_slug,
-                    "summary": conversation_summary,
-                    "messages": messages
-                })
-                
-                created_directories_info.append({
-                    "directory": directory_path,
-                    "file": file_name
-                })
-            else:
-                if idx < 5:  # Log first few conversations without messages
-                    self.log(f"Debug - Conversation '{title}' has no messages")
-        
-        self.log(f"Debug - Created {len(created_directories_info)} files with messages")
-        
-        pruned_json_path = os.path.join(data_dir, "pruned.json")
-        with open(pruned_json_path, 'w', encoding='utf-8') as json_file:
-            json.dump(pruned_data, json_file, ensure_ascii=False, indent=4)
-        
-        
-        # Cleanup empty untitled files
-        self.log("\nChecking for empty untitled files...")
-        cleanup_results = self.cleanup_empty_untitled_files(data_dir)
-        if cleanup_results['count'] > 0:
-            self.log(f"Cleanup completed: {cleanup_results['count']} empty untitled files moved")
-        
-        return created_directories_info, pruned_data
-    
-    def get_deepseek_messages(self, conversation):
-        """Get messages from a Deepseek conversation"""
-        messages = []
-        
-        # Deepseek uses same structure as ChatGPT but with 'fragments' instead of 'content'
-        # mapping contains nodes with: id, parent, children, message
-        # message contains: model, inserted_at, fragments (list of {type, content})
-        # Fragment types: REQUEST (user), RESPONSE (assistant), THINK (reasoning)
-        
-        mapping = conversation.get('mapping', {})
-        if not mapping:
-            return messages
-        
-        # Collect all message nodes with their data
-        message_nodes = []
-        for key, node in mapping.items():
-            if not isinstance(node, dict) or 'message' not in node:
-                continue
-            msg_data = node.get('message')
-            if not msg_data or not isinstance(msg_data, dict):
-                continue
-            
-            fragments = msg_data.get('fragments', [])
-            inserted_at = msg_data.get('inserted_at', '')
-            
-            if fragments:
-                message_nodes.append({
-                    'id': node.get('id', key),
-                    'parent': node.get('parent'),
-                    'inserted_at': inserted_at,
-                    'fragments': fragments
-                })
-        
-        # Sort by inserted_at timestamp
-        message_nodes.sort(key=lambda x: x.get('inserted_at', ''))
-        
-        # Process each message node
-        for node in message_nodes:
-            fragments = node.get('fragments', [])
-            
+                    role = "unknown"
+            start = len(result)
             for fragment in fragments:
-                if not isinstance(fragment, dict):
+                content = fragment.get("content")
+                if not isinstance(content, str) or not content.strip():
                     continue
-                
-                frag_type = fragment.get('type', '')
-                content = fragment.get('content', '')
-                
-                if not content or not content.strip():
-                    continue
-                
-                # Determine author based on fragment type
-                if frag_type == 'REQUEST':
-                    author = self.config["user_name"]
-                elif frag_type == 'THINK':
-                    author = f"{self.config['assistant_name']} (Thinking)"
-                elif frag_type == 'RESPONSE':
-                    author = self.config["assistant_name"]
+                fragment_type = fragment.get("type") or ""
+                author = self.config.get(role + "_name", role)
+                if fragment_type in ("REQUEST", "RESPONSE", "TEMPLATE_RESPONSE"):
+                    kind = "text"
+                elif fragment_type == "THINK":
+                    kind = "thinking"
+                    author += " (Thinking)"
+                elif fragment_type in ("FILE", "ATTACHMENT"):
+                    kind = "attachment"
+                elif fragment_type in ("TOOL_USE", "FUNCTION_CALL"):
+                    kind = "tool_use"
+                elif fragment_type.startswith("TOOL") or fragment_type in ("SEARCH", "READ_LINK", "PARTIAL_FILE_READ"):
+                    kind = "tool"
                 else:
-                    # Unknown type, skip or treat as user
-                    author = self.config["user_name"]
-                
-                messages.append({"author": author, "text": content})
-        
-        return messages
-    
-    def get_deepseek_model(self, conversation):
-        """Extract model from Deepseek conversation"""
-        mapping = conversation.get('mapping', {})
-        
-        for node_id, node in mapping.items():
-            if not isinstance(node, dict):
-                continue
-            message = node.get('message')
-            if not message or not isinstance(message, dict):
-                continue
-            
-            model = message.get('model')
-            if model:
-                return model
-        
-        return "Deepseek"  # Default fallback
-    
-    def process_deepseek_conversations(self, conversations_data, data_dir):
-        """Process Deepseek conversations with model headers"""
-        created_directories_info = []
-        pruned_data = {}
-        
-        # Deepseek uses same top-level format as ChatGPT (list of conversations)
-        if isinstance(conversations_data, dict):
-            if 'conversations' in conversations_data:
-                conversations_data = conversations_data['conversations']
-            else:
-                conversations_data = [conversations_data]
-        
-        self.log(f"Debug - Processing {len(conversations_data)} Deepseek conversations")
-        
-        for idx, conversation in enumerate(conversations_data):
-            if idx == 0:
-                self.log(f"Debug - First conversation keys: {list(conversation.keys())}")
-            
-            # Get timestamps - Deepseek uses 'updated_at' and 'inserted_at' at conversation level
-            updated_at = conversation.get('updated_at', '') or conversation.get('inserted_at', '')
-            
-            if not updated_at:
-                continue
-            
-            # Parse ISO format timestamp
-            try:
-                # Handle various timezone formats
-                ts = updated_at.replace('Z', '+00:00')
-                if '+' in ts[10:]:
-                    ts = ts[:ts.rfind('+')]
-                updated_date = datetime.fromisoformat(ts[:19])
-            except Exception as e:
-                if idx < 3:
-                    self.log(f"Debug - Failed to parse timestamp '{updated_at}': {e}")
-                continue
-            
-            directory_name = updated_date.strftime('%B_%Y')
-            directory_path = os.path.join(data_dir, directory_name)
-            os.makedirs(directory_path, exist_ok=True)
-            
-            # Get title from conversation or first user message
-            title = conversation.get('title', '')
-            messages = self.get_deepseek_messages(conversation)
-            
-            if not title:
-                for msg in messages:
-                    if msg['author'] == self.config["user_name"]:
-                        title = msg['text'][:50].replace('\n', ' ')
-                        if len(msg['text']) > 50:
-                            title += "..."
-                        break
-            
-            if not title:
-                title = 'Untitled'
-            
-            # NEW: Extract model from conversation
-            model_slug = self.get_deepseek_model(conversation)
-            
-            # keep the Cyrillic alphabet
-            sanitized_title = re.sub(r"[^\w\s\-]", "_", title, flags=re.UNICODE)
-            sanitized_title = re.sub(r"[\s\-]+", "_", sanitized_title)
-            sanitized_title = sanitized_title[:120].strip("_")
-            if not sanitized_title:
-                sanitized_title = "untitled"
+                    kind = "context"
+                if role not in ("user", "assistant"):
+                    kind = NON_DIALOGUE_ROLES.get(role, "context")
+                result.append({"author": author, "text": content, "role": role, "kind": kind})
+            if turns is not None:
+                if not has_parent:
+                    parent = previous_id
+                turns.append({"id": turn_id, "parent_id": None if parent is None else str(parent),
+                              "role": role, "message_start": start, "message_end": len(result)})
+                previous_id = turn_id
+        return result
 
-            file_name = os.path.join(directory_path, f"{sanitized_title}_{updated_date.strftime('%d_%m_%Y_%H_%M_%S')}.txt")
-            
-            if messages:
-                with open(file_name, 'w', encoding="utf-8") as file:
-                    # NEW: Write model header at the top
-                    file.write(f"# Model: {model_slug}\n")
-                    file.write(f"# Title: {title}\n")
-                    file.write(f"# Date: {updated_date.strftime('%Y-%m-%d %H:%M:%S')}\n")
-                    file.write(f"\n{'='*60}\n\n")
-                    
-                    for message in messages:
-                        file.write(f"{message['author']}\n")
-                        file.write(f"{message['text']}\n\n")
-                
-                if directory_name not in pruned_data:
-                    pruned_data[directory_name] = []
-                
-                pruned_data[directory_name].append({
-                    "title": title,
-                    "create_time": conversation.get('inserted_at', updated_at),
-                    "update_time": updated_at,
-                    "model": model_slug,
-                    "messages": messages
-                })
-                
-                created_directories_info.append({
-                    "directory": directory_path,
-                    "file": file_name
-                })
-            else:
-                if idx < 5:
-                    self.log(f"Debug - Conversation '{title}' has no messages")
-        
-        self.log(f"Debug - Created {len(created_directories_info)} files with messages")
-        
-        pruned_json_path = os.path.join(data_dir, "pruned.json")
-        with open(pruned_json_path, 'w', encoding='utf-8') as json_file:
-            json.dump(pruned_data, json_file, ensure_ascii=False, indent=4)
-        
-        return created_directories_info, pruned_data
+    def get_deepseek_model(self, conversation):
+        """Use the model identifier when the DeepSeek export supplies one."""
+        model = conversation.get("model")
+        if model:
+            return model
+        for message in conversation.get("messages") or []:
+            if isinstance(message, dict) and message.get("model"):
+                return message["model"]
+        for node in (conversation.get("mapping") or {}).values():
+            message = node.get("message") if isinstance(node, dict) else None
+            if isinstance(message, dict) and message.get("model"):
+                return message["model"]
+        return "DeepSeek"
     
+    def claude_training_turns(self, conversation):
+        messages = conversation["messages"]
+        if "turns" in conversation:
+            for turn in conversation["turns"]:
+                blocks = messages[turn["message_start"]:turn["message_end"]]
+                text = "\n\n".join(b["text"] for b in blocks if b.get("kind", "text") == "text")
+                yield ClaudeTrainingTurn(turn["id"], turn["parent_id"], turn["role"], text)
+            return
+
+        # Older pruned files retain author labels and blocks, but no turn IDs.
+        # Reconstruct speaking turns in transcript order for these files.
+        authors = {}
+        for role in ("user", "assistant"):
+            name = self.config[f"{role}_name"]
+            for suffix in ("", " (Thinking)", " (Tool Use)", " (Attachment)"):
+                authors[name + suffix] = role
+        # Standalone legacy tool rows have no public speaking turn of their own.
+        messages = (b for b in messages if authors.get(b["author"]))
+        previous_id = None
+        for index, (role, blocks) in enumerate(groupby(messages, key=lambda b: authors[b["author"]])):
+            turn_id = str(index)
+            text = ""
+            if role:
+                text = "\n\n".join(b["text"] for b in blocks if b["author"] == self.config[f"{role}_name"]
+                                   and b.get("kind", "text") == "text")
+            yield ClaudeTrainingTurn(turn_id, previous_id, role or "unknown", text)
+            previous_id = turn_id
+
+    def iter_claude_training_pairs(self, conversation, min_length):
+        """Walk native reply trees (Claude and DeepSeek both supply parent IDs)."""
+        turns = {turn.id: turn for turn in self.claude_training_turns(conversation)}
+        children = {}
+        for turn in turns.values():
+            children.setdefault(turn.parent_id, []).append(turn)
+        for prompt in turns.values():
+            if prompt.role != "user" or not prompt.text or len(prompt.text) < min_length:
+                continue
+            # All non-user nodes can connect a prompt to its public reply.
+            # Follow each branch until its next real user turn or its end.
+            pending = [(t, (), None, frozenset({prompt.id}))
+                       for t in reversed(children.get(prompt.id, ())) if t.role != "user"]
+            emitted = set()
+            while pending:
+                turn, chunks, last_text_id, visited = pending.pop()
+                if turn.id in visited:
+                    continue
+                visited = visited | {turn.id}
+                if turn.role == "assistant" and turn.text:
+                    chunks = (*chunks, turn.text)
+                    last_text_id = turn.id
+                following = children.get(turn.id, ())
+                continuations = [t for t in following if t.role != "user" and t.id not in visited]
+                if (not continuations or any(t.role == "user" for t in following)) and chunks:
+                    if last_text_id not in emitted:
+                        yield {"instruction": prompt.text, "response": "\n\n".join(chunks)}
+                        emitted.add(last_text_id)
+                pending.extend((child, chunks, last_text_id, visited) for child in reversed(continuations))
+
+    def iter_training_pairs(self, conversation, min_length):
+        provider = conversation.get("provider") or ""
+        if ("turns" in conversation or provider.casefold() == "claude"
+                or (not provider and str(conversation.get("model")).casefold().startswith("claude"))):
+            yield from self.iter_claude_training_pairs(conversation, min_length)
+            return
+        # Selected ChatGPT branches and older flattened DeepSeek transcripts.
+        # A new prompt ends the previous answer; tool results between answer
+        # fragments do not. Native prompt IDs preserve even a textless upload.
+        prompt = None
+        answer = []
+        aliases = {self.config["user_name"]: "user", self.config["assistant_name"]: "assistant"}
+        for message in conversation["messages"]:
+            if message.get("kind", "text") != "text":
+                continue
+            role = message.get("role") or aliases.get(message["author"])
+            if role == "user":
+                if prompt is not None and answer:
+                    yield {"instruction": prompt["text"], "response": "\n\n".join(answer)}
+                prompt = message if message["text"].strip() and len(message["text"]) >= min_length else None
+                answer = []
+            elif role == "assistant" and prompt is not None and message["text"].strip():
+                if "prompt_id" not in message or message["prompt_id"] == prompt.get("message_id"):
+                    answer.append(message["text"])
+        if prompt is not None and answer:
+            yield {"instruction": prompt["text"], "response": "\n\n".join(answer)}
+
     def create_training_pairs(self, pruned_data, output_file=None, min_length=10):
         """Convert conversation data to instruction-response pairs for fine-tuning."""
         if output_file is None:
             output_file = os.path.join(self.config["output_dir"], "data", "training_data.jsonl")
         
-        training_pairs = []
-        
-        for month, conversations in pruned_data.items():
-            for conversation in conversations:
-                messages = conversation["messages"]
-                
-                # Process message pairs (User -> Assistant)
-                for i in range(len(messages) - 1):
-                    # Find User->Assistant pairs
-                    if messages[i]["author"] == self.config["user_name"] and messages[i+1]["author"] == self.config["assistant_name"]:
-                        # Skip very short instructions
-                        if len(messages[i]["text"]) < min_length:
-                            continue
-                            
-                        # Create a training pair
-                        pair = {
-                            "instruction": messages[i]["text"],
-                            "response": messages[i+1]["text"]
-                        }
-                        training_pairs.append(pair)
-        
+        training_pairs = [pair for group in pruned_data.values() for conv in group
+                          for pair in self.iter_training_pairs(conv, min_length)]
+
         # Write to the appropriate format
         if output_file.endswith('.jsonl'):
             # Write to JSONL format (one JSON object per line)
@@ -1558,67 +2082,14 @@ v3 Improvements by GitHub Copilot (Claude Opus 4.5)
         self.log(f"Created {len(training_pairs)} training pairs in {output_file}")
         return training_pairs
     
-    def generate_conversation_titles(self, data_dir):
-        """Generate the conversation_titles.txt file for concept tracker"""
+    def generate_conversation_titles(self, data_dir, entries, provider=None):
+        """Index transcripts from this run in chronological order with their full original titles."""
         titles_file = os.path.join(data_dir, "conversation_titles.txt")
-        
-        # Add header for Obsidian
-        with open(titles_file, 'w', encoding='utf-8') as f:
-            f.write("---\n")
-            f.write("tags:\n")
-            f.write("  - help\n")
-            f.write("  - management\n")
-            f.write("  - memory\n")
-            f.write("  - support\n")
-            f.write("---\n\n\n")
-        
-        # Get list of all text files in data directory and subdirectories
-        all_files = []
-        for root, _, files in os.walk(data_dir):
-            for file in files:
-                if file.endswith('.txt') and file != 'conversation_titles.txt' and file != 'training_data.txt':
-                    all_files.append(os.path.join(root, file))
-        
-        # Sort files by date (extracted from filename)
-        # Fixed sorting function to handle edge cases
-        def get_sort_key(filepath):
-            filename = os.path.basename(filepath)
-            parts = filename.split('_')
-            
-            # Try to extract date components from the end of the filename
-            # Expected format: ..._DD_MM_YYYY_HH_MM_SS.txt
-            if len(parts) >= 6:
-                try:
-                    # Get the last 6 parts before .txt
-                    date_parts = parts[-6:]
-                    # Remove .txt from the last part
-                    date_parts[-1] = date_parts[-1].replace('.txt', '')
-                    
-                    # Convert to a sortable format: YYYY_MM_DD_HH_MM_SS
-                    year = date_parts[2]
-                    month = date_parts[1]
-                    day = date_parts[0]
-                    hour = date_parts[3]
-                    minute = date_parts[4]
-                    second = date_parts[5]
-                    
-                    return f"{year}_{month}_{day}_{hour}_{minute}_{second}"
-                except:
-                    # If parsing fails, return the filename as is
-                    return filename
-            else:
-                # If not enough parts, return the filename as is
-                return filename
-        
-        all_files.sort(key=get_sort_key)
-        
-        # Write file list to conversation_titles.txt
-        with open(titles_file, 'a', encoding='utf-8') as f:
-            for i, file_path in enumerate(all_files, 1):
-                # Just write the filename without the full path for readability
-                filename = os.path.basename(file_path)
-                f.write(f"{i}. {filename}\n")
-        
+        with open(titles_file, "w", encoding="utf-8") as index:
+            _write_title_header(index, provider)
+            for number, (relative_path, title) in enumerate(entries, 1):
+                # JSON quoting keeps titles containing newlines or tabs on one index line.
+                index.write(f"{number}. {relative_path}\t{json.dumps(title, ensure_ascii=False)}\n")
         return titles_file
 
     def cleanup_empty_untitled_files(self, data_dir):
@@ -1694,91 +2165,269 @@ v3 Improvements by GitHub Copilot (Claude Opus 4.5)
     # Concept tracker implementation
     class ConceptTracker:
         """
-        Analyzes conversation titles to track concepts and terminology over time
+        Analyzes conversation titles and dialogue excerpts to track concepts and terminology over time
         and generate Obsidian markdown files for concept tracking.
         """
         
         def __init__(self, core_concepts=None):
-            # Set default core concepts if none provided
-            if core_concepts is None:
-                self.core_concepts = {
-                    'AI': re.compile(r'\bAI\b|Artificial Intelligence|GPT|Claude|LLM', re.I),
-                    'Programming': re.compile(r'Python|JavaScript|Code|Programming', re.I),
-                    'Data': re.compile(r'Data|Database|CSV|JSON', re.I),
-                }
-            else:
-                self.core_concepts = core_concepts
+            self.core_concepts = compile_concepts(DEFAULT_CONCEPTS) if core_concepts is None else core_concepts
+            self.note_names = self._concept_note_names()
 
-        def process_conversation_file(self, filename):
-            """Process a file containing conversation titles and extract data."""
-            with open(filename, 'r', encoding='utf-8') as f:
-                lines = f.readlines()
-            
+        def _concept_note_names(self):
+            names = {}
+            used = {"concepts-moc", "concept-dashboard", "recurring-terms"}
+            for concept in self.core_concepts:
+                stem = re.sub(r"[^\w-]+", "_", concept).strip("_") or "Concept"
+                stem = stem.encode("utf-8")[:180].decode("utf-8", errors="ignore")
+                if re.fullmatch(r"CON|PRN|AUX|NUL|(?:COM|LPT)[1-9]", stem, re.I):
+                    stem += "_concept"
+                name = stem
+                suffix = 1
+                while name.casefold() in used:
+                    suffix += 1
+                    name = f"{stem}_{suffix}"
+                used.add(name.casefold())
+                names[concept] = name
+            return names
+
+        @staticmethod
+        def wiki_link(target, label):
+            label = re.sub(r"[\[\]|\r\n]+", " ", label).strip()
+            return f"[[{target}|{label}]]" if label and label != target else f"[[{target}]]"
+
+        @staticmethod
+        def process_conversation_file(filename):
+            """Read current date-first transcript paths and older title-first index entries."""
+            filename = Path(filename)
+            single_provider = None
+            providers = {name.casefold(): name for name in PROVIDER_NAMES.values()}
+            current = re.compile(
+                r"(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})_"
+                r"(?P<hour>\d{2})-(?P<minute>\d{2})-(?P<second>\d{2})_"
+                r"\d{2}\.\d+_(?P<title>.+)\.txt"
+            )
+            legacy = re.compile(
+                r"(?P<title>.+)_(?P<day>\d{2})_(?P<month>\d{2})_(?P<year>\d{4})_"
+                r"(?P<hour>\d{2})_(?P<minute>\d{2})_(?P<second>\d{2})\.txt"
+            )
             conversations = []
-            # Pattern to match your numbered filename format
-            pattern = r'^(\d+)\.\s+(.+)_(\d{2})_(\d{2})_(\d{4})_(\d{2})_(\d{2})_(\d{2})\.txt$'
-            
-            for line in lines:
-                match = re.match(pattern, line.strip())
-                if match:
-                    # Extract components from the filename
-                    conv = {
-                        'id': int(match.group(1)),
-                        'title': match.group(2).replace('_', ' '),
-                        'day': match.group(3),
-                        'month': match.group(4),
-                        'year': match.group(5),
-                        'hour': match.group(6),
-                        'minute': match.group(7),
-                        'second': match.group(8),
-                        'date': f"{match.group(3)}/{match.group(4)}/{match.group(5)}",
-                        'time': f"{match.group(6)}:{match.group(7)}:{match.group(8)}",
-                        'filename': line.strip()[line.find(' ')+1:],
-                        'clean_filename': line.strip()[line.find(' ')+1:].replace('.txt', '')
-                    }
-                    conversations.append(conv)
-            
+            with open(filename, encoding="utf-8") as index:
+                for line in index:
+                    if line.startswith("provider: "):
+                        single_provider = providers.get(line.partition(":")[2].strip().casefold())
+                        continue
+                    entry = re.fullmatch(r"(\d+)\. (.+)", line.rstrip("\r\n"))
+                    if not entry:
+                        continue
+                    relative_path, _, encoded_title = entry[2].partition("\t")
+                    relative_path = relative_path.replace("\\", "/")
+                    parts = relative_path.split("/")
+                    if any(part in ("", ".", "..") or ":" in part for part in parts):
+                        continue
+                    match = current.fullmatch(parts[-1]) or legacy.fullmatch(parts[-1])
+                    if not match:
+                        continue
+                    fields = match.groupdict()
+                    title = json.loads(encoded_title) if encoded_title else fields["title"].replace("_", " ")
+                    conversations.append({
+                        **fields, "id": int(entry[1]), "title": title, "filename": relative_path,
+                        "clean_filename": "Conversations/" + relative_path[:-4],
+                        "provider": providers.get(parts[0].casefold()),
+                        "iso_date": f"{fields['year']}-{fields['month']}-{fields['day']}",
+                        "date": f"{fields['day']}/{fields['month']}/{fields['year']}",
+                        "time": f"{fields['hour']}:{fields['minute']}:{fields['second']}",
+                    })
+            # Early v4 single-provider indexes stored the provider only in pruned.json.
+            if conversations and not any(c["provider"] for c in conversations):
+                pruned = filename.parent / "pruned.json"
+                if single_provider is None and pruned.is_file():
+                    with pruned.open(encoding="utf-8") as source:
+                        first = next(iter_pruned_conversations(source), {})
+                    single_provider = providers.get(str(first.get("provider", "")).casefold())
+                for conv in conversations:
+                    conv["provider"] = single_provider
+
+            # v3 indexes stored bare filenames; resolve their month folders to make full vault links.
+            legacy_names = {c["filename"] for c in conversations if "/" not in c["filename"]}
+            if legacy_names:
+                actual = {}
+                for root, dirs, files in os.walk(filename.parent):
+                    dirs[:] = [d for d in dirs if d != "_empty_untitled_cleanup"]
+                    for name in legacy_names.intersection(files):
+                        actual[name] = (Path(root) / name).relative_to(filename.parent).as_posix()
+                for conv in conversations:
+                    if conv["filename"] in actual:
+                        conv["filename"] = actual[conv["filename"]]
+                        conv["clean_filename"] = "Conversations/" + conv["filename"][:-4]
             return conversations
 
+        def match_excerpts(self, conversations, excerpts_file):
+            """Record the concepts that recur across each conversation's dialogue windows.
+
+            Returns False for builds made before excerpts were saved; those match titles only.
+            """
+            excerpts_file = Path(excerpts_file)
+            if not excerpts_file.is_file():
+                return False
+            by_path = {conv["filename"]: conv for conv in conversations}
+            with excerpts_file.open(encoding="utf-8") as stream:
+                for line in stream:
+                    record = json.loads(line)
+                    conv = by_path.get(record["path"])
+                    if conv is None:
+                        continue
+                    windows = record.get("windows") or [record.get("text", "")]
+                    need = 1 if len(windows) <= 2 else WINDOW_MIN_HITS
+                    found = set()
+                    body_patterns = getattr(self.core_concepts, "body_patterns", self.core_concepts)
+                    for name, pattern in body_patterns.items():
+                        if pattern is None:
+                            continue
+                        hits = 0
+                        for index, window in enumerate(windows):
+                            if pattern.search(window):
+                                hits += 1
+                                if hits >= need:
+                                    found.add(name)
+                                    break
+                            elif hits + len(windows) - index - 1 < need:
+                                break
+                    conv["content_concepts"] = frozenset(found)
+            return True
+
         def extract_concepts(self, conversations):
-            """Extract key concepts from conversation titles."""
+            """Match concepts in each title and across its saved dialogue windows."""
             concept_mentions = {concept: [] for concept in self.core_concepts}
-            
-            # Extract concepts based on regex patterns
             for conv in conversations:
+                found = conv.get("content_concepts", ())
                 for concept, pattern in self.core_concepts.items():
-                    if pattern.search(conv['title']):
+                    if concept in found or pattern.search(conv['title']):
                         concept_mentions[concept].append(conv)
-            
             return concept_mentions
         
+        @staticmethod
+        def distinct_titles(conversations):
+            return {title for conv in conversations if (title := " ".join(conv["title"].casefold().split()))}
+
         def extract_additional_terms(self, conversations, min_occurrences=3):
-            """Extract additional recurring terms that might be concepts."""
-            # Extract all words from titles
-            all_words = []
+            """Count a word once per distinct title, ignoring case and tracker vocabulary."""
+            counts = Counter()
+            for title in self.distinct_titles(conversations):
+                words = set(re.findall(r"\b[^\W\d_]+(?:['-][^\W\d_]+)*\b", title))
+                counts.update(word for word in words if len(word) >= 3 and word not in TITLE_STOPWORDS)
+            return {
+                word: count for word, count in counts.items()
+                if count >= min_occurrences and not any(p.fullmatch(word) for p in self.core_concepts.values())
+            }
+
+        def suggested_categories(self, conversations):
+            """Promote an optional subject only when multiple related cues recur independently."""
+            titles = self.distinct_titles(conversations)
+            existing = {re.sub(r"\W|_", "", name.casefold()) for name in self.core_concepts}
+            suggestions = {}
+            for category, cues in CATEGORY_CUES.items():
+                if re.sub(r"\W|_", "", category.casefold()) in existing:
+                    continue
+                branches = "|".join(f"(?P<cue{i}>{cue})" for i, cue in enumerate(cues))
+                matcher = re.compile(r"\b(?:" + branches + r")\b", re.I)
+                # The index groups inflections together and keeps overlapping titles from
+                # inflating coverage. Only observed, still-untracked terms enter the rule.
+                hits = {}
+                for title in titles:
+                    for match in matcher.finditer(title):
+                        hits.setdefault(match.lastgroup, {}).setdefault(match.group(), set()).add(title)
+                terms = {}
+                supported_cues = 0
+                for forms in hits.values():
+                    novel = {form: seen for form, seen in forms.items()
+                             if not any(p.fullmatch(form) for p in self.core_concepts.values())}
+                    if novel and len(set.union(*novel.values())) >= 2:
+                        supported_cues += 1
+                        terms.update(novel)
+                if supported_cues >= 2:
+                    coverage = len(set.union(*terms.values()))
+                    if coverage >= 3:
+                        suggestions[category] = (sorted(terms), coverage)
+            return suggestions
+
+        def recurring_topics(self, conversations, vocabulary):
+            """Discover common-noun collocations without assigning an unknown word to a domain."""
+            # Many generated chat titles end in workflow labels such as "implementation
+            # assistance". Even when frequent, these make poor standalone subject names.
+            boilerplate = set("""
+                analysis assistance comparison configuration creation debugging design development
+                discussion editing enhancement evaluation example examples exploration generation guide
+                implementation improvement insights integration management methodology overview planning
+                processing project projects refinement report request research resolution results review
+                solution solutions strategies strategy suggestions summary support synthesis testing tips
+                troubleshooting update validation verification workflow
+            """.split())
+            head_nouns = set("""
+                accessibility architecture chemistry conservation ecology education energy finance
+                habitat health imaging infrastructure logistics materials mechanics medicine physics
+                policy recovery restoration safety security storage supply therapy tourism transport
+            """.split())
+            word_pattern = re.compile(r"(?<![\w'-])[^\W\d_]{3,}(?![\w'-])")
+            seen_titles, names = set(), set()
+            word_counts, pairs = Counter(), {}
             for conv in conversations:
-                words = re.findall(r'\b[A-Za-z][A-Za-z0-9]{2,}\b', conv['title'])
-                all_words.extend([w for w in words if len(w) > 3])  # Only include words longer than 3 chars
-            
-            # Count word frequencies
-            word_counts = Counter(all_words)
-            
-            # Filter for words that appear multiple times
-            recurring_terms = {word: count for word, count in word_counts.items() 
-                            if count >= min_occurrences}
-            
-            # Remove common words and words already in core concepts
-            common_words = {'with', 'that', 'this', 'from', 'have', 'what', 'your', 'request', 'help', 'about', 'using'}
-            for word in list(recurring_terms.keys()):
-                if word.lower() in common_words:
-                    del recurring_terms[word]
-                for concept in self.core_concepts:
-                    if word.lower() in concept.lower():
-                        del recurring_terms[word]
-                        break
-            
-            return recurring_terms
-        
+                title = " ".join(conv["title"].split())
+                key = title.casefold()
+                if key in seen_titles:
+                    continue
+                seen_titles.add(key)
+                spans = list(word_pattern.finditer(title))
+                words = [span.group().casefold() for span in spans]
+                word_counts.update(set(words))
+                for i, span in enumerate(spans):
+                    token = span.group()
+                    # Acronyms and mixed-case identifiers are usually names. In
+                    # sentence-case prose a capitalised word mid-title can be one too.
+                    if (token.isupper() or any(c.isupper() for c in token[1:]) or
+                            (i and token.istitle() and spans[i - 1].group().islower())):
+                        names.add(words[i])
+                for i, (left, right) in enumerate(zip(spans, spans[1:])):
+                    first, head = words[i:i + 2]
+                    if not title[left.end():right.start()].isspace():
+                        continue
+                    if (first == head or first in TITLE_STOPWORDS or head in TITLE_STOPWORDS or
+                            first in boilerplate or head in boilerplate):
+                        continue
+                    if head not in head_nouns and not head.endswith(
+                            ("ation", "ition", "ology", "ography", "ometry", "omics", "istics", "therapy", "culture")):
+                        continue
+                    context = frozenset(words) - {first, head} - TITLE_STOPWORDS - boilerplate
+                    if context:
+                        phrase = first + " " + head
+                        contexts, lowercase = pairs.setdefault(phrase, (set(), set()))
+                        contexts.add(context)
+                        if right.group().islower() and (left.group().islower() or left.start() == 0):
+                            lowercase.add(context)
+
+            existing_names = {re.sub(r"[\W_]+", "", name.casefold()) for name in self.core_concepts}
+            candidates = []
+            for phrase, (contexts, lowercase) in pairs.items():
+                first, head = phrase.split(" ")
+                if len(contexts) < 3 or not lowercase or first in names or head in names:
+                    continue
+                # Near-identical templates with a single extra word should count once.
+                distinct = []
+                for context in sorted(contexts, key=lambda c: (len(c), sorted(c))):
+                    if all(len(context & other) / len(context | other) < 0.5 for other in distinct):
+                        distinct.append(context)
+                support = len(distinct)
+                association = support / min(word_counts[first], word_counts[head])
+                if support < 3 or association < 0.4:
+                    continue
+                if phrase.replace(" ", "") in existing_names or any(p.search(phrase) for p in self.core_concepts.values()):
+                    continue
+                if any(phrase == name.casefold() or phrase in forms for name, (forms, _) in vocabulary.items()):
+                    continue
+                candidates.append((phrase, support, association))
+            ranked = sorted(candidates, key=lambda item: (-item[1], -item[2], item[0]))
+            return [(phrase, support) for phrase, support, _ in ranked[:6]]
+
+
         def analyze_concept_evolution(self, concept_mentions, conversations):
             """Analyze how concepts evolved over time."""
             evolution = {}
@@ -1850,7 +2499,25 @@ v3 Improvements by GitHub Copilot (Claude Opus 4.5)
             
             return related
 
-        def generate_concept_notes(self, concept_mentions, evolution, related_concepts, output_dir):
+        @staticmethod
+        def note_path(stem, provider=None):
+            return f"Providers/{provider}/{stem}" if provider else stem
+
+        def write_navigation(self, note, provider, providers, current):
+            """Link to generated pages without relying on duplicate note basenames."""
+            if provider:
+                note.write("[All providers](../../Concepts-MOC.md) · ")
+            links = [self.wiki_link(self.note_path(stem, provider), label) for stem, label in (
+                ("Concepts-MOC", "Concept index"),
+                ("Concept-Dashboard", "Dashboard"),
+                ("Recurring-Terms", "Recurring terms"),
+            ) if stem != current]
+            note.write(" · ".join(links) + "\n\n")
+            if not provider and providers:
+                links = [self.wiki_link(self.note_path("Concepts-MOC", name), name) for name in providers]
+                note.write("Provider indexes: " + " · ".join(links) + "\n\n")
+
+        def generate_concept_notes(self, concept_mentions, evolution, related_concepts, output_dir, provider=None):
             """Generate Obsidian notes for each concept."""
             os.makedirs(output_dir, exist_ok=True)
             
@@ -1861,29 +2528,34 @@ v3 Improvements by GitHub Copilot (Claude Opus 4.5)
                 # Sort mentions by date
                 mentions.sort(key=lambda x: f"{x['year']}-{x['month']}-{x['day']}")
                 
-                filename = os.path.join(output_dir, f"{concept.replace(' ', '_')}.md")
+                note_name = self.note_names[concept]
+                filename = os.path.join(output_dir, f"{note_name}.md")
                 
                 with open(filename, 'w', encoding='utf-8') as f:
                     # YAML frontmatter
                     f.write(f"---\n")
-                    f.write(f"concept: \"{concept}\"\n")
-                    f.write(f"first_mention: \"{evolution[concept]['first_mention']['date']}\"\n")
-                    f.write(f"last_mention: \"{evolution[concept]['last_mention']['date']}\"\n")
+                    f.write(f"concept: {json.dumps(concept, ensure_ascii=False)}\n")
+                    f.write(f"first_mention: {evolution[concept]['first_mention']['iso_date']}\n")
+                    f.write(f"last_mention: {evolution[concept]['last_mention']['iso_date']}\n")
                     f.write(f"mentions: {len(mentions)}\n")
+                    f.write(f"concept_scope: {provider or 'All providers'}\n")
                     
                     # Add related concepts to frontmatter
                     if related_concepts.get(concept):
                         f.write("related:\n")
                         for related in related_concepts[concept][:5]:  # Top 5 related
-                            f.write(f"  - \"{related['concept']}\"\n")
+                            f.write(f"  - {json.dumps(related['concept'], ensure_ascii=False)}\n")
                     
                     f.write("tags:\n")
-                    f.write(f"  - concept/{concept.lower()}\n")
+                    f.write("  - chatinsights/concept\n")
+                    f.write(f"  - concept/{note_name.lower()}\n")
                     f.write(f"  - tracking\n")
                     f.write(f"---\n\n")
                     
                     # Content
                     f.write(f"# {concept}\n\n")
+                    f.write(self.wiki_link(self.note_path("Concepts-MOC", provider),
+                                           f"{provider or 'All providers'} concept index") + "\n\n")
                     
                     f.write(f"## Overview\n")
                     f.write(f"Concept tracked across {len(mentions)} conversations from {evolution[concept]['first_mention']['date']} to {evolution[concept]['last_mention']['date']}.\n\n")
@@ -1899,141 +2571,126 @@ v3 Improvements by GitHub Copilot (Claude Opus 4.5)
                     if related_concepts.get(concept):
                         f.write("\n## Related Concepts\n")
                         for related in related_concepts[concept][:5]:
-                            f.write(f"- [[{related['concept']}]] - {related['shared_conversations']} shared conversations ({related['similarity']:.2f} similarity)\n")
+                            name = related['concept']
+                            link = self.wiki_link(self.note_path(self.note_names[name], provider), name)
+                            f.write(f"- {link} - {related['shared_conversations']} shared conversations ({related['similarity']:.2f} similarity)\n")
                     
                     # Chronological mentions
                     f.write("\n## Chronological Mentions\n\n")
                     for conv in mentions:
-                        clean_filename = conv['clean_filename']
-                        f.write(f"- [[{clean_filename}]] - {conv['date']}\n")
-        
-        def generate_moc(self, concept_mentions, evolution, output_dir):
-            """Generate a Map of Content for all concepts."""
-            moc_path = os.path.join(output_dir, "Concepts-MOC.md")
-            
-            with open(moc_path, 'w', encoding='utf-8') as f:
-                f.write("---\ntags:\n  - MOC\n  - concepts\n---\n\n")
-                f.write("# Concepts Map of Content\n\n")
-                
-                # Calculate date range from all conversations
-                all_convs = []
-                for mentions in concept_mentions.values():
-                    all_convs.extend(mentions)
-                
-                if all_convs:
-                    all_convs.sort(key=lambda x: f"{x['year']}-{x['month']}-{x['day']}")
-                    first_date = all_convs[0]['date']
-                    last_date = all_convs[-1]['date']
-                    f.write(f"## Overview\nTracking key concepts across conversations from {first_date} to {last_date}.\n\n")
-                else:
-                    f.write("## Overview\nTracking key concepts across conversations.\n\n")
-                
-                f.write("## Key Concepts\n\n")
-                
-                # Sort concepts by number of mentions
-                sorted_concepts = sorted(
-                    [(concept, mentions) for concept, mentions in concept_mentions.items() if mentions],
-                    key=lambda x: len(x[1]), 
-                    reverse=True
-                )
-                
-                for concept, mentions in sorted_concepts:
-                    # Only include concepts with mentions
-                    f.write(f"- [[{concept}]] - {len(mentions)} mentions")
-                    if concept in evolution and 'first_mention' in evolution[concept]:
-                        f.write(f" (first: {evolution[concept]['first_mention']['date']})")
-                    f.write("\n")
-                
-                f.write("\n## Concept Categories\n\n")
-                f.write("- [[AI Systems]]\n")
-                f.write("- [[Programming Projects]]\n")
-                f.write("- [[Data Analysis]]\n")
-                f.write("- [[Development Topics]]\n")
-                f.write("- [[Security & Privacy]]\n")
-                
-                f.write("\n## Dataview Queries\n\n")
-                f.write("```dataview\nTABLE concept, mentions, first_mention\nFROM #concept\nSORT mentions DESC\n```\n")
-        
-        def generate_dashboard(self, concept_mentions, evolution, output_dir):
-            """Generate an Obsidian dashboard for concept tracking with embedded queries."""
-            dashboard_path = os.path.join(output_dir, "Concept-Dashboard.md")
-            
-            with open(dashboard_path, 'w', encoding='utf-8') as f:
-                f.write("---\ntags:\n  - dashboard\n  - concepts\n---\n\n")
-                f.write("# Concept Tracking Dashboard\n\n")
-                
-                f.write("## Concept Timeline\n\n")
-                f.write("```dataview\nCALENDAR file.cday\nFROM #concept\n```\n\n")
-                
-                f.write("## Top Concepts\n\n")
-                f.write("```dataview\nTABLE concept, mentions AS \"Count\"\nFROM #concept\nSORT mentions DESC\nLIMIT 10\n```\n\n")
-                
-                f.write("## Recent Updates\n\n")
-                f.write("```dataview\nTABLE concept, mentions, last_mention AS \"Last Updated\"\nFROM #concept\nSORT file.mtime DESC\nLIMIT 5\n```\n\n")
-                
-                f.write("## Concept Network\n\n")
-                f.write("For a visual network of concept relationships, consider using the Obsidian Graph View filtered to show only concept notes.\n\n")
-                
-                f.write("## Concept Categories\n\n")
-                # Create a table of concept categories and their counts
-                categories = {
-                    'AI Systems': ['AI', 'GPT', 'Claude', 'LLM', 'Language Model'],
-                    'Programming': ['Python', 'JavaScript', 'Code', 'Programming', 'API'],
-                    'Data & Analysis': ['Data', 'Database', 'CSV', 'JSON', 'Analysis'],
-                    'Development': ['Development', 'Software', 'Application', 'Framework'],
-                    'Cloud & Infrastructure': ['Cloud', 'AWS', 'Azure', 'Deploy'],
-                    'Security': ['Security', 'Privacy', 'Encryption', 'Authentication']
-                }
-                
-                for category, related_terms in categories.items():
-                    count = 0
-                    for concept, mentions in concept_mentions.items():
-                        if any(term.lower() in concept.lower() for term in related_terms):
-                            count += len(mentions)
-                    
-                    f.write(f"- **{category}**: {count} mentions\n")
+                        link = self.wiki_link(conv['clean_filename'], conv['title'])
+                        f.write(f"- {link} - {conv['date']}\n")
 
-        def generate_term_analysis(self, terms, output_dir):
-            """Generate a note about additional recurring terms found in titles."""
+        def generate_moc(self, concept_mentions, evolution, output_dir, provider, providers, conversations):
+            """Write the scoped concept index, including a plain Markdown list for every reader."""
+            title = f"{provider} Concepts" if provider else "Concepts"
+            with (output_dir / "Concepts-MOC.md").open("w", encoding="utf-8") as note:
+                note.write(f"---\ntags: [MOC, concepts]\n---\n\n# {title} Map of Content\n\n")
+                self.write_navigation(note, provider, providers, "Concepts-MOC")
+                if conversations:
+                    days = [c["iso_date"] for c in conversations]
+                    note.write(f"{len(days):,} conversations from {min(days)} to {max(days)}.\n\n")
+                note.write("## Key Concepts\n\n")
+                for concept, mentions in sorted(concept_mentions.items(), key=lambda item: -len(item[1])):
+                    if mentions:
+                        target = self.note_path(self.note_names[concept], provider)
+                        link = self.wiki_link(target, concept)
+                        first = evolution[concept]["first_mention"]["iso_date"]
+                        note.write(f"- {link} — {len(mentions):,} mentions since {first}\n")
+                note.write("\n## Concept dates and counts\n\n")
+                moc = self.note_path("Concepts-MOC", provider)
+                note.write('```dataview\nTABLE WITHOUT ID link(file.path, concept) AS "Concept", '
+                           'mentions AS "Mentions", first_mention AS "First mention", last_mention AS "Last mention"\n'
+                           f'FROM outgoing([[{moc}]]) AND #chatinsights/concept\nSORT mentions DESC, concept ASC\n```\n')
+
+        def generate_dashboard(self, output_dir, provider, providers, conversations):
+            """Query the indexed conversations' dates and the concept notes linked by this MOC."""
+            title = f"{provider} Concept Tracking" if provider else "Concept Tracking"
+            moc = self.note_path("Concepts-MOC", provider)
+            concept_source = f"FROM outgoing([[{moc}]]) AND #chatinsights/concept"
+            folder = "Conversations"
+            if provider and all(c["filename"].startswith(provider + "/") for c in conversations):
+                folder += "/" + provider
+            # Earlier v4 builds encode UTC creation day at the start of the filename.
+            # Existing transcripts can contain arbitrary inline Date fields in their text.
+            date_expr = "default(date(substring(file.name, 0, 10)), conversation_date)"
+            with (output_dir / "Concept-Dashboard.md").open("w", encoding="utf-8") as note:
+                note.write(f"---\ntags: [dashboard, concepts]\n---\n\n# {title} Dashboard\n\n")
+                self.write_navigation(note, provider, providers, "Concept-Dashboard")
+                note.write("## Conversation timeline\n\n")
+                note.write(f'```dataview\nCALENDAR {date_expr}\nFROM "{folder}"\nWHERE typeof({date_expr}) = "date"\n```\n\n')
+                monthly = Counter(c["iso_date"][:7] for c in conversations)
+                note.write("> [!info]- Conversations by month\n> | Month | Conversations |\n> | --- | ---: |\n")
+                for month, count in sorted(monthly.items()):
+                    note.write(f"> | {month} | {count:,} |\n")
+                note.write('\n## Top concepts\n\n```dataview\nTABLE WITHOUT ID link(file.path, concept) AS "Concept", '
+                           f'mentions AS "Mentions"\n{concept_source}\nSORT mentions DESC, concept ASC\nLIMIT 10\n```\n\n')
+                note.write('## Most recently mentioned\n\n```dataview\nTABLE WITHOUT ID link(file.path, concept) AS "Concept", '
+                           f'last_mention AS "Last mention"\n{concept_source}\nSORT last_mention DESC, concept ASC\nLIMIT 5\n```\n')
+
+        def generate_term_analysis(self, terms, output_dir, conversations):
+            """Export the exact active tracker and a paste-ready, evidence-supported revision."""
+            source = getattr(self.core_concepts, "source_lines", {})
+            active = "\n".join(source.get(name, f"{name}: {pattern.pattern}")
+                               for name, pattern in self.core_concepts.items())
+            suggestions = self.suggested_categories(conversations)
+            phrases = self.recurring_topics(conversations, suggestions)
+            proposed = [active] if active else []
+            for category, (forms, _) in suggestions.items():
+                # Literal titles can include punctuation, for example a slash in TCP/IP.
+                literals = [form if re.fullmatch(r"[\w'-]+(?: [\w'-]+)*", form)
+                            else r"(?<!\w)" + re.escape(form) + r"(?!\w)" for form in forms]
+                proposed.append(f"{category}: " + " | ".join(literals))
+            proposed.extend(f"{phrase.title()}: {phrase}" for phrase, _ in phrases)
+            proposed = "\n".join(proposed)
+            fence = chr(96) * max([3] + [len(run) + 1 for run in re.findall(r"\x60+", proposed)])
             terms_path = os.path.join(output_dir, "Recurring-Terms.md")
-            
-            with open(terms_path, 'w', encoding='utf-8') as f:
-                f.write("---\ntags:\n  - terminology\n  - analysis\n---\n\n")
-                f.write("# Recurring Terms in Conversations\n\n")
-                f.write("These terms appear frequently in your conversation titles and may represent additional concepts to track.\n\n")
-                
-                f.write("## Term Frequency\n\n")
-                
-                # Sort terms by frequency
-                sorted_terms = sorted(terms.items(), key=lambda x: x[1], reverse=True)
-                
-                for term, count in sorted_terms:
-                    f.write(f"- **{term}**: {count} occurrences\n")
-                
-                f.write("\n## Suggested New Concepts\n\n")
-                f.write("Consider adding these high-frequency terms to your concept tracking system:\n\n")
-                
-                # Suggest the top terms as potential concepts
-                for term, count in sorted_terms[:10]:
-                    if count >= 5:  # Only suggest terms with 5+ occurrences
-                        f.write(f"- [[{term}]] ({count} occurrences)\n")
+            with open(terms_path, "w", encoding="utf-8") as note:
+                note.write("---\ntags:\n  - terminology\n  - analysis\n---\n\n")
+                note.write("# Recurring Terms in Conversations\n\n")
+                note.write("## Tracker used for this build\n\n")
+                note.write(f"{fence}text\n{active}\n{fence}\n\n")
+                note.write("## Suggested tracker for the next build\n\n")
+                if suggestions or phrases:
+                    note.write("Copy this complete block into **Core Concepts to Track** to use the additions.\n\n")
+                else:
+                    note.write("The current tracker is ready to reuse. No additional category met the evidence threshold.\n\n")
+                note.write(f"{fence}text\n{proposed}\n{fence}\n\n")
+                note.write("## Evidence for new categories\n\n")
+                note.write("Vocabulary-based categories need at least two related cues from their "
+                           "subject dictionary. Each cue must appear in two distinct titles, with at least "
+                           "three titles across the category. Inflections count as one cue. Only observed "
+                           "terms outside the active rules enter the suggestion.\n\n")
+                for category, (forms, count) in suggestions.items():
+                    note.write(f"- **{category}** · {count} distinct titles · {', '.join(forms)}\n")
+                note.write("\nThe tracker also looks for recurring two-word subjects in these titles. "
+                           "A phrase needs at least three different surrounding contexts and must appear "
+                           "in at least 40% of the titles containing its rarer word. "
+                           "Up to six such phrases can become standalone categories.\n\n")
+                for phrase, count in phrases:
+                    note.write(f"- **{phrase.title()}** · {count} distinct title contexts\n")
+                note.write("\n## Term frequency\n\n")
+                note.write("These additional words occur in at least three distinct titles. "
+                           "Capitalisation and repeated uses in a title count once.\n\n")
+                for term, count in sorted(terms.items(), key=lambda item: (-item[1], item[0])):
+                    note.write(f"- **{term}** · {count} titles\n")
+                if not terms:
+                    note.write("No additional terms reached three distinct titles.\n")
 
-        def process(self, input_file, output_dir):
-            """Process conversations and generate Obsidian notes."""
-            conversations = self.process_conversation_file(input_file)
+        def _write_scope(self, conversations, output_dir, provider, providers):
             concept_mentions = self.extract_concepts(conversations)
             evolution = self.analyze_concept_evolution(concept_mentions, conversations)
             related_concepts = self.find_related_concepts(concept_mentions)
             
             # Generate Obsidian files
             os.makedirs(output_dir, exist_ok=True)
-            self.generate_concept_notes(concept_mentions, evolution, related_concepts, output_dir)
-            self.generate_moc(concept_mentions, evolution, output_dir)
-            self.generate_dashboard(concept_mentions, evolution, output_dir)
+            self.generate_concept_notes(concept_mentions, evolution, related_concepts, output_dir, provider)
+            self.generate_moc(concept_mentions, evolution, output_dir, provider, providers, conversations)
+            self.generate_dashboard(output_dir, provider, providers, conversations)
             
             # Additional analysis
             additional_terms = self.extract_additional_terms(conversations)
-            self.generate_term_analysis(additional_terms, output_dir)
+            self.generate_term_analysis(additional_terms, output_dir, conversations)
             
             # Calculate orphaned conversations (conversations with no concept matches)
             conversations_with_concepts = set()
@@ -2049,6 +2706,21 @@ v3 Improvements by GitHub Copilot (Claude Opus 4.5)
                 'concepts': {concept: len(mentions) for concept, mentions in concept_mentions.items()},
                 'additional_terms': additional_terms
             }
+
+        def process(self, input_file, output_dir, conversations=None):
+            """Build the combined index and one independently computed index per provider."""
+            if conversations is None:
+                conversations = self.process_conversation_file(input_file)
+            output_dir = Path(output_dir)
+            groups = {}
+            for conversation in conversations:
+                if conversation["provider"]:
+                    groups.setdefault(conversation["provider"], []).append(conversation)
+            providers = sorted(groups)
+            result = self._write_scope(conversations, output_dir, None, providers)
+            for provider in providers:
+                self._write_scope(groups[provider], output_dir / "Providers" / provider, provider, providers)
+            return result
 
 def main():
     root = tk.Tk()
